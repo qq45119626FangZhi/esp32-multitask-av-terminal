@@ -6,6 +6,7 @@ idf_component_register(
     "storage/xiaozhi_sdcard.c"
     "camera/xiaozhi_camera.c"
     "display/xiaozhi_camview.c"
+    "display/xiaozhi_camstamp.c"
     "led/xiaozhi_led.c"
     "adc_button/adc_button.c"
     "internet/xiaozhi_wifi.c"

@@ -14,6 +14,7 @@
 
 #include "xiaozhi_appmode.h"
 #include "xiaozhi_camera.h"
+#include "xiaozhi_camstamp.h"
 
 #define TAG "camview"
 
@@ -237,6 +238,8 @@ static void camview_task(void *arg)
             /* 持 LVGL 锁写入图像缓冲，避免与渲染任务同时访问 */
             if (lvgl_port_lock(50)) {
                 camview_scale(s_pix, src, src_w, src_h, dst_w, dst_h, swap_bytes);
+                /* 北京时间水印：直接画进像素缓冲，跟随帧刷新，不额外触发 LVGL 重绘 */
+                xiaozhi_camstamp_draw(s_pix, dst_w, dst_h);
                 lv_obj_invalidate(s_img);
                 lvgl_port_unlock();
             }
