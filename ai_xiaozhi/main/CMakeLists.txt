@@ -2,6 +2,7 @@ idf_component_register(
   SRCS 
     "main.c"
     "app/xiaozhi_appmode.c"
+    "storage/xiaozhi_sdcard.c"
     "adc_button/adc_button.c"
     "internet/xiaozhi_wifi.c"
     "internet/xiaozhi_active.c"
@@ -16,6 +17,7 @@ idf_component_register(
   INCLUDE_DIRS 
     "."
     "app"
+    "storage"
     "adc_button"
     "internet"
     "display"

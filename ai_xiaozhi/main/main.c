@@ -12,6 +12,7 @@
 #include "xiaozhi_sr.h"
 #include "xiaozhi_ws.h"
 #include "xiaozhi_appmode.h"
+#include "xiaozhi_sdcard.h"
 
 void adc_button_cb(void *arg, void *usr_data);
 // 创建所有的环形缓冲区
@@ -71,6 +72,9 @@ void app_main(void)
     xiaozhi_lvgl_init();
     // 界面就绪后刷新一次标题（显示当前工作模式）
     xiaozhi_appmode_refresh_ui();
+    // SD卡存储初始化（M1）：上电挂载 + 容量/写速日志 + 拔卡自动重挂载
+    // XIAOZHI_SD_ENABLE=0 时为空实现，不影响既有语音链路
+    xiaozhi_sdcard_init();
     // wifi的初始化~
     xiaozhi_wifi_init();
     // 获取验证码的初始化
