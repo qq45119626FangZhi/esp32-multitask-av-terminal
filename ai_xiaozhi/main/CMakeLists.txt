@@ -1,6 +1,7 @@
 idf_component_register(
   SRCS 
     "main.c"
+    "app/xiaozhi_appmode.c"
     "adc_button/adc_button.c"
     "internet/xiaozhi_wifi.c"
     "internet/xiaozhi_active.c"
@@ -11,8 +12,10 @@ idf_component_register(
     "audio/xiaozhi_audio_encoder.c"
     "audio/xiaozhi_audio_decoder.c"
     "audio/xiaozhi_sr.c"
+    
   INCLUDE_DIRS 
     "."
+    "app"
     "adc_button"
     "internet"
     "display"

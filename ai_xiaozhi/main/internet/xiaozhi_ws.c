@@ -1,4 +1,5 @@
 #include "xiaozhi_ws.h"
+#include <stdio.h>
 
 static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 
@@ -176,4 +177,27 @@ void xiaozhi_ws_send_iot_desc(void)
 void xiaozhi_ws_send_iot_state(void)
 {
   xiaozhi_ws_send_text(iot_state_json_str, strlen(iot_state_json_str));
+}
+
+/* 上报当前工作模式（语音/门铃/监控），供云端与大模型同步 */
+void xiaozhi_ws_send_iot_mode_state(const char *mode_name)
+{
+    if (ws_client == NULL || mode_name == NULL) {
+        return;
+    }
+    // 未连接时直接跳过，避免 send_text 阻塞
+    if (!esp_websocket_client_is_connected(ws_client)) {
+        ESP_LOGI(TAG, "ws not connected, skip mode state: %s", mode_name);
+        return;
+    }
+
+    char state_buf[160];
+    int len = snprintf(state_buf, sizeof(state_buf),
+                       "{\"type\":\"iot\",\"states\":[{\"name\":\"Mode\",\"state\":{\"mode\":\"%s\"}}],\"update\":true}",
+                       mode_name);
+    if (len <= 0 || len >= (int)sizeof(state_buf)) {
+        ESP_LOGW(TAG, "mode state buffer too small");
+        return;
+    }
+    xiaozhi_ws_send_text(state_buf, (size_t)len);
 }

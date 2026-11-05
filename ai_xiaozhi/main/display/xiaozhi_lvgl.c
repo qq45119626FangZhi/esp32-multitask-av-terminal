@@ -199,6 +199,10 @@ void xiaozhi_lvgl_show_init(void)
 /* 修改标题的方法 */
 void xiaozhi_lvgl_set_title(char *title)
 {
+    // 界面未初始化（title_label 还未创建）时直接返回，避免早期调用崩溃
+    if (title_label == NULL || title == NULL) {
+        return;
+    }
     // 上锁
     lvgl_port_lock(0);
     lv_label_set_text(title_label, title);

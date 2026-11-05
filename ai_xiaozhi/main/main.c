@@ -11,6 +11,7 @@
 #include "xiaozhi_lvgl.h"
 #include "xiaozhi_sr.h"
 #include "xiaozhi_ws.h"
+#include "xiaozhi_appmode.h"
 
 void adc_button_cb(void *arg, void *usr_data);
 // 创建所有的环形缓冲区
@@ -33,6 +34,7 @@ xiaozhi_handle_t xiaozhi_handle;
 
 typedef enum {
     SW2_SINGLE_CLICK,
+    SW2_LONG_PRESS_START,
     SW3_SINGLE_CLICK,
     SW3_LONG_PRESS_START,
 } adc_button_event_t;
@@ -51,16 +53,24 @@ void app_main(void)
     // 注册处理二进制音频数据帧的方法
     xiaozhi_handle.process_binary_audio_frame = process_binary_audio_frame;
 
+    // 模式仲裁模块初始化（语音 / 门铃 / 监控 三模式互斥）
+    xiaozhi_appmode_init();
     // Initialize ADC button
     adc_button_init();
     // 注册sw2注册单击事件的回调
     adc_button_register_sw2_callback(BUTTON_SINGLE_CLICK, adc_button_cb, (void *)SW2_SINGLE_CLICK);
+#if XIAOZHI_APPMODE_SW2_LONG_DOORBELL
+    // 注册sw2长按事件的回调（门铃触发）
+    adc_button_register_sw2_callback(BUTTON_LONG_PRESS_START, adc_button_cb, (void *)SW2_LONG_PRESS_START);
+#endif
     // 注册sw3的单击事件回调
     adc_button_register_sw3_callback(BUTTON_SINGLE_CLICK, adc_button_cb, (void *)SW3_SINGLE_CLICK);
     // 注册sw3的长按事件回调
     adc_button_register_sw3_callback(BUTTON_LONG_PRESS_START, adc_button_cb, (void *)SW3_LONG_PRESS_START);
     // lvgl初始化
     xiaozhi_lvgl_init();
+    // 界面就绪后刷新一次标题（显示当前工作模式）
+    xiaozhi_appmode_refresh_ui();
     // wifi的初始化~
     xiaozhi_wifi_init();
     // 获取验证码的初始化
@@ -88,9 +98,24 @@ void adc_button_cb(void *arg, void *usr_data)
     switch (event_type) {
         case SW2_SINGLE_CLICK:
             ESP_LOGI(TAG, "SW2 SINGLE CLICK");
+#if XIAOZHI_APPMODE_SW2_SINGLE_SWITCH
+            // 切换工作模式：语音 -> 门铃 -> 监控 -> 语音
+            xiaozhi_appmode_button_switch();
+#endif
+            break;
+        case SW2_LONG_PRESS_START:
+            ESP_LOGI(TAG, "SW2 LONG PRESS START");
+#if XIAOZHI_APPMODE_SW2_LONG_DOORBELL
+            // 门铃触发：切到门铃模式（已在该模式时作为重复触发）
+            xiaozhi_appmode_button_doorbell();
+#endif
             break;
         case SW3_SINGLE_CLICK:
             ESP_LOGI(TAG, "SW3 SINGLE CLICK");
+#if XIAOZHI_APPMODE_SW3_SINGLE_SWITCH
+            // 切换工作模式：语音 -> 门铃 -> 监控 -> 语音
+            xiaozhi_appmode_button_switch();
+#endif
             break;
         case SW3_LONG_PRESS_START:
             ESP_LOGI(TAG, "SW3 LONG PRESS START");
@@ -127,6 +152,12 @@ void xiaozhi_ringbuffer_test(void *pvParameters)
 // 注册被唤醒的回调
 void xiaozhi_wakeup_callback(void)
 {
+    // 模式仲裁门控：仅当当前模式允许语音时才走原有唤醒流程（默认关闭门控，行为不变）
+    if (!xiaozhi_appmode_voice_enabled()) {
+        ESP_LOGI(TAG, "voice disabled in mode: %s", xiaozhi_appmode_name(xiaozhi_appmode_get()));
+        return;
+    }
+
     if (xiaozhi_handle.xiaozhi_state == XIAOZHI_STATE_IDLE) {
         // 发起建立连接
         bool is_connected = xiaozhi_ws_connect_sync();
@@ -215,6 +246,8 @@ void xiaozhi_process_text_frame(char *text_frame)
             xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
         }
     }
+
+    //语音切换的功能
     if (strcmp(type->valuestring, "iot") == 0) {
         cJSON *cmdsItem = cJSON_GetObjectItem(root, "commands");
         cJSON *cmdItem = cJSON_GetArrayItem(cmdsItem, 0);
@@ -231,6 +264,9 @@ void xiaozhi_process_text_frame(char *text_frame)
                 is_mute = cJSON_IsTrue(muteItem);
             }
             xiaozhi_audio_mute_set(is_mute);
+        } else if (strcmp(method, "SetMode") == 0) {
+            // 语音口令切换工作模式（语音 / 门铃 / 监控）
+            xiaozhi_appmode_voice_command(parametersItem);
         }
     }
 }

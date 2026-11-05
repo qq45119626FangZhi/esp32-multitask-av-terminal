@@ -113,6 +113,7 @@ void xiaozhi_sr_fetch_task(void *arg)
     {
 
       // if vad cache is exists, please attach the cache to the front of processed_audio to avoid data loss
+      //需要判断环形缓冲区是否满了
       if (result->vad_cache_size > 0)
       {
         // 如果有缓冲数据，就将缓冲数据也放入至环形缓冲区，注意：一定要在正常的处理音频之前放入
