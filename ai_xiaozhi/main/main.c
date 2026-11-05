@@ -12,7 +12,10 @@
 #include "xiaozhi_sr.h"
 #include "xiaozhi_ws.h"
 #include "xiaozhi_appmode.h"
+#include "xiaozhi_doorbell.h"
 #include "xiaozhi_sdcard.h"
+#include "xiaozhi_camera.h"
+#include "xiaozhi_camview.h"
 
 void adc_button_cb(void *arg, void *usr_data);
 // 创建所有的环形缓冲区
@@ -81,6 +84,15 @@ void app_main(void)
     xiaozhi_active_init();
     // ES8311的初始化
     xiaozhi_audio_init();
+    // 摄像头初始化（M2）：SCCB 复用上面刚创建的 I2C 总线，必须放在 xiaozhi_audio_init() 之后
+    // 默认 JPEG 模式（QVGA 320x240），XIAOZHI_CAM_ENABLE=0 时为空实现
+    xiaozhi_camera_init(XIAOZHI_CAM_FMT_JPEG);
+    // 上电抓拍自检：抓 XIAOZHI_CAM_BOOT_SNAPSHOTS(3) 张 QVGA JPEG 到 SD
+    xiaozhi_camera_boot_snapshots(XIAOZHI_CAM_BOOT_SNAPSHOTS);
+    // 屏幕右上角 80x100 摄像头叠加预览（叠在 AI 小智界面之上）
+    xiaozhi_camview_init();
+    // 门铃业务初始化（注册门铃模式钩子：响铃/屏显/事件日志/录像钩子）
+    xiaozhi_doorbell_init();
     // ! 初始化小智的状态为IDLE
     xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
     // SR的初始化.0
@@ -191,6 +203,13 @@ void xiaozhi_wakeup_callback(void)
 // vad的状态发送改变的回调
 void xiaozhi_sr_vad_change_callback(void)
 {
+#if XIAOZHI_DOORBELL_RING_VAD_GATE
+    // 门铃响铃期间屏蔽 VAD：喇叭的"叮咚"会被 MIC 拾取，避免自激/误唤醒
+    if (xiaozhi_doorbell_is_ringing()) {
+        return;
+    }
+#endif
+
     // 检测到人声  1. 我们在说话  2. 小智在说话
     if (xiaozhi_handle.vad_current_state == VAD_SPEECH) {
         // if (xiaozhi_handle.xiaozhi_state != XIAOZHI_STATE_SPEAKING)

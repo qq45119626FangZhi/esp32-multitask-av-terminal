@@ -201,3 +201,27 @@ void xiaozhi_ws_send_iot_mode_state(const char *mode_name)
     }
     xiaozhi_ws_send_text(state_buf, (size_t)len);
 }
+
+/* 上报门铃事件（SW2 长按触发），供云端/App 侧提示 */
+void xiaozhi_ws_send_doorbell_event(const char *event_id, bool recording)
+{
+    if (ws_client == NULL || event_id == NULL) {
+        return;
+    }
+    // 未连接时直接跳过，避免 send_text 阻塞
+    if (!esp_websocket_client_is_connected(ws_client)) {
+        ESP_LOGI(TAG, "ws not connected, skip doorbell event: %s", event_id);
+        return;
+    }
+
+    char state_buf[192];
+    int len = snprintf(state_buf, sizeof(state_buf),
+                       "{\"type\":\"iot\",\"states\":[{\"name\":\"Doorbell\",\"state\":{\"event\":\"pressed\","
+                       "\"id\":\"%s\",\"recording\":%s}}],\"update\":true}",
+                       event_id, recording ? "true" : "false");
+    if (len <= 0 || len >= (int)sizeof(state_buf)) {
+        ESP_LOGW(TAG, "doorbell state buffer too small");
+        return;
+    }
+    xiaozhi_ws_send_text(state_buf, (size_t)len);
+}
