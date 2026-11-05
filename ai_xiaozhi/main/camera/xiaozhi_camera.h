@@ -29,11 +29,34 @@
 /* 摄像头总开关：0 = 全部接口为空实现（不初始化 DVP，不占用 PSRAM） */
 #define XIAOZHI_CAM_ENABLE           1
 
+/* 上电即初始化摄像头（M2 原有行为）：
+ *   1 = 上电 xiaozhi_camera_init() + xiaozhi_camera_boot_snapshots() 抓拍自检；
+ *   0 = 上电不启用摄像头（默认）：只有切到监控模式时由 xiaozhi_camview 的模式钩子
+ *       xiaozhi_camera_init()，退出监控模式立即 deinit 归还 PSRAM。 */
+#define XIAOZHI_CAM_BOOT_INIT        0
+
 /* XCLK 频率（OV2640 支持 6~27MHz，20MHz 为常用值） */
 #define XIAOZHI_CAM_XCLK_HZ          (20 * 1000 * 1000)
 
 /* 帧缓冲个数：2 个可边采集边处理（都放 PSRAM，QVGA RGB565 约 150KB/个） */
 #define XIAOZHI_CAM_FB_COUNT         2
+
+/* 相机 DMA 缓冲放在哪里（决定性开关，内部 SRAM 紧张时直接决定能否初始化成功）：
+ *   0 = 自动（推荐）：先看内部 RAM 是否够（16KB 连续 DMA 缓冲 + 4KB cam_task 栈），
+ *       够则走内部 DMA（官方默认行为，画质/带宽最好），不够则自动改用 PSRAM DMA；
+ *   1 = 强制 PSRAM DMA：ESP32-S3/S2 支持，DVP DMA 直接写 PSRAM 帧缓冲，
+ *       不再申请 16KB 连续内部 RAM；
+ *   2 = 强制内部 DMA：官方默认，需要 16KB 连续内部 RAM + 4KB 任务栈。
+ *
+ * 背景：监控模式是在语音链路（Wi-Fi/TLS/esp-sr AFE/LVGL）全部起来之后才初始化相机，
+ * 那时内部 RAM 常常只剩几 KB，于是报
+ *   cam_dma_config: DMA buffer 16384 Byte malloc failed, the current largest free block:xxxx Byte
+ * 自动模式会在这个场景下切到 PSRAM DMA（初始化失败时还会反向重试一次）。 */
+#define XIAOZHI_CAM_DMA_MODE         0
+
+/* 自动模式的门限：内部最大连续空闲块 >= 该值才认为"内部 DMA 够用"
+ * （16KB DMA 缓冲 + 4KB cam_task 栈 + 4KB 余量） */
+#define XIAOZHI_CAM_INTERNAL_DMA_MIN (24 * 1024)
 
 /* JPEG 压缩质量：0~63，数值越小画质越好、体积越大 */
 #define XIAOZHI_CAM_JPEG_QUALITY     12

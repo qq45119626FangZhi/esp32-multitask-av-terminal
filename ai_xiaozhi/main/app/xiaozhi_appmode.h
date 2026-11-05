@@ -54,6 +54,8 @@ typedef struct {
 #define XIAOZHI_APPMODE_SW3_SINGLE_SWITCH   1
 /* SW2 长按触发门铃（同时切到门铃模式） */
 #define XIAOZHI_APPMODE_SW2_LONG_DOORBELL   1
+/* ASR 文本兜底：云端没有下发 Mode.SetMode 时，直接用识别文本关键词切模式（默认开启） */
+#define XIAOZHI_APPMODE_STT_FALLBACK        1
 
 /* ---------------- 对外 API ---------------- */
 
@@ -79,6 +81,10 @@ void xiaozhi_appmode_button_doorbell(void);
 
 /* 语音入口：解析 Mode.SetMode 的 parameters（支持字符串或数字，见 .c 内说明） */
 esp_err_t xiaozhi_appmode_voice_command(cJSON *parameters);
+
+/* 语音入口 2（兜底）：对 ASR 识别文本做关键词匹配，命中则请求切换，返回 true
+ * 用于云端只回文字、不下发 Mode.SetMode 的场景（XIAOZHI_APPMODE_STT_FALLBACK=1 时生效） */
+bool xiaozhi_appmode_voice_text(const char *text);
 
 /* 界面就绪后刷新一次标题（LVGL 初始化完成后调用） */
 void xiaozhi_appmode_refresh_ui(void);

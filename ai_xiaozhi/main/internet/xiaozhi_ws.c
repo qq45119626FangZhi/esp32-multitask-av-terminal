@@ -170,6 +170,7 @@ void xiaozhi_ws_send_abort(void)
 
 void xiaozhi_ws_send_iot_desc(void)
 {
+  ESP_LOGI(TAG, "send iot desc, len=%d", (int)strlen(iot_desc_json_str));
   xiaozhi_ws_send_text(iot_desc_json_str, strlen(iot_desc_json_str));
 }
 

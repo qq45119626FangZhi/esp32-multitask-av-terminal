@@ -16,6 +16,7 @@
 #include "xiaozhi_sdcard.h"
 #include "xiaozhi_camera.h"
 #include "xiaozhi_camview.h"
+#include "xiaozhi_led.h"
 
 void adc_button_cb(void *arg, void *usr_data);
 // 创建所有的环形缓冲区
@@ -85,12 +86,19 @@ void app_main(void)
     // ES8311的初始化
     xiaozhi_audio_init();
     // 摄像头初始化（M2）：SCCB 复用上面刚创建的 I2C 总线，必须放在 xiaozhi_audio_init() 之后
-    // 默认 JPEG 模式（QVGA 320x240），XIAOZHI_CAM_ENABLE=0 时为空实现
+    // 默认不再上电初始化：XIAOZHI_CAM_BOOT_INIT=0 时摄像头由监控模式钩子按需启动
+    // （置 1 可恢复 M2 的“上电初始化 + 抓拍自检”验证行为）
+#if XIAOZHI_CAM_BOOT_INIT
     xiaozhi_camera_init(XIAOZHI_CAM_FMT_JPEG);
     // 上电抓拍自检：抓 XIAOZHI_CAM_BOOT_SNAPSHOTS(3) 张 QVGA JPEG 到 SD
     xiaozhi_camera_boot_snapshots(XIAOZHI_CAM_BOOT_SNAPSHOTS);
-    // 屏幕右上角 80x100 摄像头叠加预览（叠在 AI 小智界面之上）
+#endif
+    // 摄像头预览视图：默认只注册监控模式钩子（不建画面、不启用摄像头）；
+    // 切到监控模式 = 启动摄像头 + 全屏预览，切走 = 关闭画面 + 释放摄像头
     xiaozhi_camview_init();
+    // 状态灯（WS2812 ×2，DIN=GPIO46）：监控模式摄像头画面打开后点亮 LED2 绿色，
+    // 切到语音/门铃模式（画面关闭）自动熄灭；XIAOZHI_LED_ENABLE=0 时为空实现
+    xiaozhi_led_init();
     // 门铃业务初始化（注册门铃模式钩子：响铃/屏显/事件日志/录像钩子）
     xiaozhi_doorbell_init();
     // ! 初始化小智的状态为IDLE
@@ -239,6 +247,11 @@ void xiaozhi_process_text_frame(char *text_frame)
     }
 
     cJSON *type = cJSON_GetObjectItem(root, "type");
+    if (!cJSON_IsString(type)) {
+        ESP_LOGW(TAG, "text frame without type: %s", text_frame);
+        cJSON_Delete(root);
+        return;
+    }
     if (strcmp(type->valuestring, "hello") == 0) {
         // ! 修改hello回应成功的标志位
         xEventGroupSetBits(xiaozhi_handle.ws_event_group, WS_HELLO_SENT_BIT);
@@ -274,24 +287,47 @@ void xiaozhi_process_text_frame(char *text_frame)
     if (strcmp(type->valuestring, "iot") == 0) {
         cJSON *cmdsItem = cJSON_GetObjectItem(root, "commands");
         cJSON *cmdItem = cJSON_GetArrayItem(cmdsItem, 0);
-        cJSON *parametersItem = cJSON_GetObjectItem(cmdItem, "parameters");
+        if (cmdItem == NULL) {
+            // 携带 states/descriptors 的 iot 帧（状态同步）不处理，避免空指针
+            ESP_LOGI(TAG, "iot frame without commands, ignored");
+        } else {
+            cJSON *parametersItem = cJSON_GetObjectItem(cmdItem, "parameters");
+            cJSON *methodItem = cJSON_GetObjectItem(cmdItem, "method");
+            const char *method = cJSON_IsString(methodItem) ? methodItem->valuestring : NULL;
 
-        char *method = cJSON_GetObjectItem(cmdItem, "method")->valuestring;
-        if (strcmp(method, "SetVolume") == 0) {
-            int volumne = cJSON_GetObjectItem(parametersItem, "volume")->valueint;
-            xiaozhi_audio_volume_set(volumne);
-        } else if (strcmp(method, "SetMute") == 0) {
-            cJSON *muteItem = cJSON_GetObjectItem(parametersItem, "mute");
-            bool is_mute = false;
-            if (cJSON_IsBool(muteItem)) {
-                is_mute = cJSON_IsTrue(muteItem);
+            if (method == NULL) {
+                ESP_LOGW(TAG, "iot command without method: %s", text_frame);
+            } else if (strcmp(method, "SetVolume") == 0) {
+                cJSON *volumeItem = cJSON_GetObjectItem(parametersItem, "volume");
+                if (cJSON_IsNumber(volumeItem)) {
+                    xiaozhi_audio_volume_set(volumeItem->valueint);
+                }
+            } else if (strcmp(method, "SetMute") == 0) {
+                cJSON *muteItem = cJSON_GetObjectItem(parametersItem, "mute");
+                bool is_mute = false;
+                if (cJSON_IsBool(muteItem)) {
+                    is_mute = cJSON_IsTrue(muteItem);
+                }
+                xiaozhi_audio_mute_set(is_mute);
+            } else if (strcmp(method, "SetMode") == 0 || strcmp(method, "Mode.SetMode") == 0) {
+                // 语音口令切换工作模式（语音 / 门铃 / 监控）
+                ESP_LOGI(TAG, "iot SetMode received");
+                xiaozhi_appmode_voice_command(parametersItem);
+            } else {
+                ESP_LOGW(TAG, "unknown iot method: %s", method);
             }
-            xiaozhi_audio_mute_set(is_mute);
-        } else if (strcmp(method, "SetMode") == 0) {
-            // 语音口令切换工作模式（语音 / 门铃 / 监控）
-            xiaozhi_appmode_voice_command(parametersItem);
         }
     }
+
+    // 语音口令兜底：云端只回文字、不下发 Mode.SetMode 时，用 ASR 文本本地切模式
+    if (strcmp(type->valuestring, "stt") == 0) {
+        cJSON *textItem = cJSON_GetObjectItem(root, "text");
+        if (cJSON_IsString(textItem)) {
+            xiaozhi_appmode_voice_text(textItem->valuestring);
+        }
+    }
+
+    cJSON_Delete(root);
 }
 
 // 处理二进制音频数据帧的方法

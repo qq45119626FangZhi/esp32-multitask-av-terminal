@@ -284,6 +284,87 @@ esp_err_t xiaozhi_appmode_voice_command(cJSON *parameters)
     return xiaozhi_appmode_request(target, XIAOZHI_MODE_SRC_VOICE);
 }
 
+/* -------------------------------------------------------------------------- */
+/* 语音口令兜底：直接对 ASR 文本做关键词匹配                                    */
+/*   云端有时只把口令当聊天回一句“好的”，不下发 Mode.SetMode，                  */
+/*   这里用识别文本本地兜底，保证“切换到监控模式”这类说法一定能生效。           */
+/* -------------------------------------------------------------------------- */
+
+#if XIAOZHI_APPMODE_STT_FALLBACK
+
+static bool xiaozhi_appmode_has_kw(const char *text, const char *kw)
+{
+    return (text != NULL && kw != NULL && kw[0] != '\0' && strstr(text, kw) != NULL);
+}
+
+bool xiaozhi_appmode_voice_text(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+
+    /* 必须带“动作”词，避免聊天里顺口提到“监控/门铃”就误切模式 */
+    bool has_action = xiaozhi_appmode_has_kw(text, "切换") || xiaozhi_appmode_has_kw(text, "切到") ||
+                      xiaozhi_appmode_has_kw(text, "换到") || xiaozhi_appmode_has_kw(text, "进入") ||
+                      xiaozhi_appmode_has_kw(text, "打开") || xiaozhi_appmode_has_kw(text, "开启") ||
+                      xiaozhi_appmode_has_kw(text, "回到") || xiaozhi_appmode_has_kw(text, "返回") ||
+                      xiaozhi_appmode_has_kw(text, "退出") || xiaozhi_appmode_has_kw(text, "关闭") ||
+                      xiaozhi_appmode_has_kw(text, "模式") || xiaozhi_appmode_has_kw(text, "switch") ||
+                      xiaozhi_appmode_has_kw(text, "mode");
+    if (!has_action) {
+        return false;
+    }
+
+    /* 1. 无明确目标：“切换模式 / 下一个模式” -> 循环切 */
+    if (xiaozhi_appmode_has_kw(text, "下一个") || xiaozhi_appmode_has_kw(text, "下个模式") ||
+        xiaozhi_appmode_has_kw(text, "next")) {
+        ESP_LOGI(TAG, "voice-text: \"%s\" -> next", text);
+        xiaozhi_appmode_request_next(XIAOZHI_MODE_SRC_VOICE);
+        return true;
+    }
+
+    /* 2. 明确要回语音：“退出监控 / 关闭门铃 / 回到语音” */
+    if (xiaozhi_appmode_has_kw(text, "退出监控") || xiaozhi_appmode_has_kw(text, "关闭监控") ||
+        xiaozhi_appmode_has_kw(text, "退出门铃") || xiaozhi_appmode_has_kw(text, "关闭门铃") ||
+        xiaozhi_appmode_has_kw(text, "回到语音") || xiaozhi_appmode_has_kw(text, "返回语音") ||
+        xiaozhi_appmode_has_kw(text, "语音模式") || xiaozhi_appmode_has_kw(text, "聊天模式")) {
+        ESP_LOGI(TAG, "voice-text: \"%s\" -> voice", text);
+        xiaozhi_appmode_request(XIAOZHI_MODE_VOICE, XIAOZHI_MODE_SRC_VOICE);
+        return true;
+    }
+
+    /* 3. 门铃 / 监控 */
+    if (xiaozhi_appmode_has_kw(text, "门铃") || xiaozhi_appmode_has_kw(text, "doorbell")) {
+        ESP_LOGI(TAG, "voice-text: \"%s\" -> doorbell", text);
+        xiaozhi_appmode_request(XIAOZHI_MODE_DOORBELL, XIAOZHI_MODE_SRC_VOICE);
+        return true;
+    }
+    if (xiaozhi_appmode_has_kw(text, "监控") || xiaozhi_appmode_has_kw(text, "monitor")) {
+        ESP_LOGI(TAG, "voice-text: \"%s\" -> monitor", text);
+        xiaozhi_appmode_request(XIAOZHI_MODE_MONITOR, XIAOZHI_MODE_SRC_VOICE);
+        return true;
+    }
+
+    /* 4. 只说了“语音/voice” */
+    if (xiaozhi_appmode_has_kw(text, "语音") || xiaozhi_appmode_has_kw(text, "voice")) {
+        ESP_LOGI(TAG, "voice-text: \"%s\" -> voice", text);
+        xiaozhi_appmode_request(XIAOZHI_MODE_VOICE, XIAOZHI_MODE_SRC_VOICE);
+        return true;
+    }
+
+    return false;
+}
+
+#else /* XIAOZHI_APPMODE_STT_FALLBACK */
+
+bool xiaozhi_appmode_voice_text(const char *text)
+{
+    (void)text;
+    return false;
+}
+
+#endif /* XIAOZHI_APPMODE_STT_FALLBACK */
+
 void xiaozhi_appmode_refresh_ui(void)
 {
     xiaozhi_mode_t mode = xiaozhi_appmode_get();

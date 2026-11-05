@@ -54,7 +54,12 @@ void xiaozhi_lvgl_init(void)
     ESP_LOGI(TAG, "Add LCD screen");
     const lvgl_port_display_cfg_t disp_cfg = {.io_handle = io_handle,
                                               .panel_handle = panel_handle,
-                                              .buffer_size = LCD_H_RES * LCD_DRAW_BUFF_HEIGHT * 2,
+                                              /* buffer_size 的单位是"像素"，esp_lvgl_port 内部会再乘
+                                               * color_bytes(2) 得到字节数。原写法多乘了一次 2，
+                                               * 实际每块 = 320*16*2*2 = 20480B，双缓冲白占 40KB
+                                               * 内部 DMA RAM；修正后每块 10240B、双缓冲共 20KB，
+                                               * 为监控模式的相机（DMA 缓冲/cam_task 栈）腾出 20KB。 */
+                                              .buffer_size = LCD_H_RES * LCD_DRAW_BUFF_HEIGHT,
                                               .double_buffer = true,
                                               .hres = LCD_H_RES,
                                               .vres = LCD_V_RES,
