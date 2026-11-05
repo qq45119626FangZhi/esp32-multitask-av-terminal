@@ -10,6 +10,7 @@ idf_component_register(
     "adc_button/adc_button.c"
     "internet/xiaozhi_wifi.c"
     "internet/xiaozhi_active.c"
+    "internet/xiaozhi_time.c"
     "internet/xiaozhi_ws.c"
     "display/xiaozhi_lcd.c"
     "display/xiaozhi_lvgl.c"

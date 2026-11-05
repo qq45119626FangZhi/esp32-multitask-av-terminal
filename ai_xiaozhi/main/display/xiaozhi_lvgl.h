@@ -21,3 +21,6 @@ void xiaozhi_lvgl_set_title(char *title);
 void xiaozhi_lvgl_set_text(char *text);
 /* 修改emoji的方法 */
 void xiaozhi_lvgl_set_emoji(char *emoji_name);
+
+/* 修改标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"），由 xiaozhi_time 每秒调用 */
+void xiaozhi_lvgl_set_datetime(const char *datetime);

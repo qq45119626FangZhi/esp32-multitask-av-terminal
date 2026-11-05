@@ -17,6 +17,7 @@
 #include "xiaozhi_camera.h"
 #include "xiaozhi_camview.h"
 #include "xiaozhi_led.h"
+#include "xiaozhi_time.h"
 
 void adc_button_cb(void *arg, void *usr_data);
 // 创建所有的环形缓冲区
@@ -81,6 +82,9 @@ void app_main(void)
     xiaozhi_sdcard_init();
     // wifi的初始化~
     xiaozhi_wifi_init();
+    // wifi 已连上（xiaozhi_wifi_init 阻塞到拿到 IP）：SNTP 校时一次（CST-8 北京时间），
+    // 成功后标题栏右侧显示 "YYYY-MM-DD HH:MM:SS"，未授时保持 "--"
+    xiaozhi_time_start();
     // 获取验证码的初始化
     xiaozhi_active_init();
     // ES8311的初始化

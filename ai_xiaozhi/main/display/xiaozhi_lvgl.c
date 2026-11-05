@@ -23,6 +23,8 @@ lv_obj_t *screen = NULL;
 lv_obj_t *title_label = NULL;
 lv_obj_t *emoji_label = NULL;
 lv_obj_t *text_label = NULL;
+/* 标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"），未授时显示 "--" */
+lv_obj_t *datetime_label = NULL;
 
 typedef struct {
     char *name;
@@ -171,8 +173,14 @@ void xiaozhi_lvgl_show_init(void)
     lv_obj_set_style_text_font(title_label, &font_puhui_14_1, 0);
     // 设置label的文本
     lv_label_set_text(title_label, "AI小智");
-    // 设置居中
-    lv_obj_set_align(title_label, LV_ALIGN_CENTER);
+    // 标题靠左、时间靠右，两者共用 320x30 的标题条，互不遮挡
+    lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 6, 0);
+
+    // ! 标题栏右侧的北京时间（由 xiaozhi_time 每秒刷新，未授时显示 "--"）
+    datetime_label = lv_label_create(title_container);
+    lv_obj_set_style_text_font(datetime_label, &font_puhui_14_1, 0);
+    lv_label_set_text(datetime_label, "--");
+    lv_obj_align(datetime_label, LV_ALIGN_RIGHT_MID, -4, 0);
 
     // ! emoji区域
     // 创建label标签
@@ -240,6 +248,20 @@ void xiaozhi_lvgl_set_emoji(char *emoji_name)
     if (!is_find) {
         lv_label_set_text(emoji_label, "🙂");
     }
+    // 解锁
+    lvgl_port_unlock();
+}
+
+/* 修改标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"） */
+void xiaozhi_lvgl_set_datetime(const char *datetime)
+{
+    // 界面未初始化 / 传入空指针时直接返回，避免早期调用崩溃
+    if (datetime_label == NULL || datetime == NULL) {
+        return;
+    }
+    // 上锁
+    lvgl_port_lock(0);
+    lv_label_set_text(datetime_label, datetime);
     // 解锁
     lvgl_port_unlock();
 }
