@@ -33,8 +33,9 @@
 /* 1 = 挂载失败时格式化（会清空整卡数据！默认 0 保守） */
 #define XIAOZHI_SD_FORMAT_IF_FAIL 0
 
-/* 1 = 挂载成功后做一次写速自检（写 512KB 再删除），用于 M1 验收 */
-#define XIAOZHI_SD_SPEED_TEST 1
+/* 1 = 挂载成功后做一次写速自检（写 512KB 再删除），用于 M1 验收
+ * 当前置 0：调试三模切换期间不向卡写任何数据 */
+#define XIAOZHI_SD_SPEED_TEST 0
 
 /* 守护任务重试周期（ms） */
 #define XIAOZHI_SD_RETRY_MS 5000

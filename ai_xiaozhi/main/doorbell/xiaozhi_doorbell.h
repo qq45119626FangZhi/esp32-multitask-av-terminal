@@ -33,8 +33,9 @@
 /* 1 = 向云端上报门铃事件（ws 未连接时自动跳过） */
 #define XIAOZHI_DOORBELL_WS_NOTIFY 1
 
-/* 1 = 每次事件追加一行到 /sdcard/LOG/event.csv（SD 未挂载时跳过） */
-#define XIAOZHI_DOORBELL_LOG_ENABLE 1
+/* 1 = 每次事件追加一行到 /sdcard/LOG/event.csv（SD 未挂载时跳过）
+ * 当前置 0：调试三模切换期间不向卡写任何数据，改为只打串口日志 */
+#define XIAOZHI_DOORBELL_LOG_ENABLE 0
 
 /* 事件录像时长（ms）；M4 规划值 20s */
 #define XIAOZHI_DOORBELL_RECORD_MS 20000
