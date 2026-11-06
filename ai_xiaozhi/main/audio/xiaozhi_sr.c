@@ -5,7 +5,7 @@ void xiaozhi_sr_feed_task(void *arg);
 /* fetch 数据的任务 */
 void xiaozhi_sr_fetch_task(void *arg);
 
-static esp_afe_sr_iface_t *afe_handle = NULL;
+static const esp_afe_sr_iface_t *afe_handle = NULL;
 esp_afe_sr_data_t *afe_data = NULL;
 
 #define TAG "xiaozhi_sr"
@@ -55,7 +55,7 @@ void xiaozhi_sr_feed_task(void *arg)
     // 示例项目中使用的假数据
     // esp_get_feed_data(true, i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
     // 问ES8311要数据
-    xiaozhi_audio_record(i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
+    xiaozhi_audio_record((uint8_t *)i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
     afe_handle->feed(afe_data, i2s_buff);
   }
 }

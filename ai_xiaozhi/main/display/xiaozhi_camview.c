@@ -393,10 +393,10 @@ esp_err_t xiaozhi_camview_open(bool fullscreen)
         lv_obj_set_style_border_width(s_img, 1, 0);
         lv_obj_set_style_border_color(s_img, lv_color_hex(0x303030), 0);
     }
-    lv_obj_remove_flag(s_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(s_img, false);
     lv_obj_set_style_radius(s_img, 0, 0);
     lv_obj_set_style_pad_all(s_img, 0, 0);
-    lv_obj_remove_flag(s_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_img, false);
     lv_obj_move_foreground(s_img);
     lvgl_port_unlock();
 
@@ -482,11 +482,11 @@ void xiaozhi_camview_set_visible(bool visible)
     s_visible = visible;
     if (lvgl_port_lock(100)) {
         if (visible) {
-            lv_obj_remove_flag(s_img, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_hidden(s_img, false);
             lv_obj_move_foreground(s_img);
             lv_obj_invalidate(s_img);
         } else {
-            lv_obj_add_flag(s_img, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_hidden(s_img, true);
         }
         lvgl_port_unlock();
     }

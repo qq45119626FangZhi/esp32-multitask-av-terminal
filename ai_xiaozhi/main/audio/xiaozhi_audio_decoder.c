@@ -29,9 +29,11 @@ void xiaozhi_audio_decoder_task(void *pvParameters)
   esp_audio_dec_info_t aud_info;
   while (1)
   {
-    // 从ws2decoder的环形缓冲区中提取数据
-    void *rev_pointer = xRingbufferReceive(xiaozhi_handle.ring_buffer_ws2decoder_handle, &in_frame.len, portMAX_DELAY);
+    // 从ws2decoder的环形缓冲区中提取数据（xRingbufferReceive 需要 size_t*，故用临时变量中转）
+    size_t item_size = 0;
+    void *rev_pointer = xRingbufferReceive(xiaozhi_handle.ring_buffer_ws2decoder_handle, &item_size, portMAX_DELAY);
     in_frame.buffer = rev_pointer;
+    in_frame.len = (uint32_t)item_size;
     while (in_frame.len > 0)
     {
       // 开始解码

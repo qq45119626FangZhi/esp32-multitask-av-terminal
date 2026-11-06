@@ -2,7 +2,6 @@
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "driver/i2s_tdm.h"
-#include "driver/i2s.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 
