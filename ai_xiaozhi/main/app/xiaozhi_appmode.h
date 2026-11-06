@@ -62,7 +62,13 @@ typedef struct {
 /* 初始化（main.c 初始化区调用一次，创建请求队列与仲裁任务） */
 void xiaozhi_appmode_init(void);
 
-/* 注册某个模式的生命周期钩子（须在 init 之后调用，可在任意时刻注册） */
+/* 注册某个模式的生命周期钩子（须在 init 之后调用，可在任意时刻注册）。
+ *
+ * 同一模式支持**多个模块各自注册一格**（M5 起）：进入模式按注册顺序执行，
+ * 退出模式按相反顺序执行，因此"后注册的先释放"。
+ * 典型用法：监控模式 = xiaozhi_camview（先，负责开摄像头/画面）
+ *                      + xiaozhi_recorder（后，负责录像，退出时先收尾）。
+ * 每个模式最多 XIAOZHI_APPMODE_MAX_OPS(4) 个，满了返回 ESP_ERR_NO_MEM。 */
 esp_err_t xiaozhi_appmode_register(xiaozhi_mode_t mode, const xiaozhi_mode_ops_t *ops);
 
 /* 读取当前模式 / 模式名字（"voice"/"doorbell"/"monitor"） / 是否处于某模式 */

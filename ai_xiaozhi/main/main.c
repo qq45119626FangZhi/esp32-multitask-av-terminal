@@ -18,6 +18,8 @@
 #include "xiaozhi_camview.h"
 #include "xiaozhi_led.h"
 #include "xiaozhi_time.h"
+#include "xiaozhi_recorder.h"
+#include "xiaozhi_http.h"
 
 void adc_button_cb(void *arg, void *usr_data);
 // 创建所有的环形缓冲区
@@ -105,6 +107,10 @@ void app_main(void)
     xiaozhi_led_init();
     // 门铃业务初始化（注册门铃模式钩子：响铃/屏显/事件日志/录像钩子）
     xiaozhi_doorbell_init();
+    // M5 录像初始化：监控模式连续录 MJPEG-AVI（3 分钟切片、循环覆盖、卡满保护、
+    // 掉盘降级），并向门铃注入事件录像后端。须在 camview / doorbell 之后调用
+    // （同一模式的钩子按注册顺序执行：先开预览，再开录像）
+    xiaozhi_recorder_init();
     // ! 初始化小智的状态为IDLE
     xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
     // SR的初始化.0
@@ -115,6 +121,10 @@ void app_main(void)
     xiaozhi_audio_decoder_init();
     // ws初始化
     xiaozhi_ws_init();
+    // M6 局域网 Web（esp_http_server）：手机浏览器访问板子 IP 即可
+    //   浏览/下载 SD 卡文件、看 MJPEG 实时预览（预览只在监控模式可用）
+    // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
+    xiaozhi_http_init();
 
     xTaskCreatePinnedToCoreWithCaps(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", 16 * 1024, NULL, 5, NULL, 1, MALLOC_CAP_SPIRAM);
 

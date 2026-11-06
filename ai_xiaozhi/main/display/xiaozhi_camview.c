@@ -46,6 +46,11 @@ static volatile bool s_visible = false;
 static TaskHandle_t s_task = NULL;
 static SemaphoreHandle_t s_task_done = NULL;
 
+/* 帧订阅（M5 录像 / M6 网页流）：默认全空，零开销 */
+static portMUX_TYPE s_tap_mux = portMUX_INITIALIZER_UNLOCKED;
+static xiaozhi_camview_frame_cb_t s_tap_cb[XIAOZHI_CAMVIEW_TAP_SLOTS];
+static void *s_tap_ctx[XIAOZHI_CAMVIEW_TAP_SLOTS];
+
 static int s_xmap[XIAOZHI_CAMVIEW_MAX_W];
 static int s_xmap_src_w = -1;
 static int s_xmap_dst_w = -1;
@@ -166,6 +171,41 @@ static void camview_scale(uint16_t *dst, const uint16_t *src, int src_w, int src
 }
 
 /* -------------------------------------------------------------------------- */
+/* 帧订阅分发（在预览任务上下文同步执行，订阅者必须快速返回）                     */
+/* -------------------------------------------------------------------------- */
+
+static bool camview_has_tap(void)
+{
+    bool any = false;
+    taskENTER_CRITICAL(&s_tap_mux);
+    for (int i = 0; i < XIAOZHI_CAMVIEW_TAP_SLOTS; i++) {
+        if (s_tap_cb[i] != NULL) {
+            any = true;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_tap_mux);
+    return any;
+}
+
+static void camview_dispatch_taps(const uint8_t *jpeg, size_t len, int w, int h)
+{
+    xiaozhi_camview_frame_cb_t cbs[XIAOZHI_CAMVIEW_TAP_SLOTS];
+    void *ctxs[XIAOZHI_CAMVIEW_TAP_SLOTS];
+
+    taskENTER_CRITICAL(&s_tap_mux);
+    memcpy(cbs, s_tap_cb, sizeof(cbs));
+    memcpy(ctxs, s_tap_ctx, sizeof(ctxs));
+    taskEXIT_CRITICAL(&s_tap_mux);
+
+    for (int i = 0; i < XIAOZHI_CAMVIEW_TAP_SLOTS; i++) {
+        if (cbs[i] != NULL) {
+            cbs[i](jpeg, len, w, h, ctxs[i]);
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
 /* 预览任务                                                                     */
 /* -------------------------------------------------------------------------- */
 static void camview_task(void *arg)
@@ -193,6 +233,12 @@ static void camview_task(void *arg)
             continue;
         }
         fail_count = 0;
+
+        /* M5/M6：把同一帧 JPEG 分发给订阅者（录像/网页流），不额外 grab 摄像头。
+         * 没有订阅者时 camview_has_tap() 只是一次加锁查表，开销可忽略。 */
+        if (fb->format == PIXFORMAT_JPEG && camview_has_tap()) {
+            camview_dispatch_taps(fb->buf, fb->len, fb->width, fb->height);
+        }
 
         const uint16_t *src = NULL;
         int src_w = 0;
@@ -502,6 +548,19 @@ void xiaozhi_camview_stop(void)
     (void)xiaozhi_camview_close();
 }
 
+esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb, void *ctx)
+{
+    if (slot < 0 || slot >= XIAOZHI_CAMVIEW_TAP_SLOTS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    taskENTER_CRITICAL(&s_tap_mux);
+    s_tap_cb[slot] = cb;
+    s_tap_ctx[slot] = ctx;
+    taskEXIT_CRITICAL(&s_tap_mux);
+    ESP_LOGI(TAG, "frame tap %d %s", slot, (cb != NULL) ? "attached" : "detached");
+    return ESP_OK;
+}
+
 #else /* XIAOZHI_CAMVIEW_ENABLE == 0（或摄像头关闭）：空实现 */
 
 esp_err_t xiaozhi_camview_init(void)
@@ -531,6 +590,13 @@ bool xiaozhi_camview_is_visible(void)
 }
 void xiaozhi_camview_stop(void)
 {
+}
+esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb, void *ctx)
+{
+    (void)slot;
+    (void)cb;
+    (void)ctx;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 #endif

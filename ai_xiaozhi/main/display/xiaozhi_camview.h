@@ -1,6 +1,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -94,3 +96,23 @@ bool xiaozhi_camview_is_visible(void);
 
 /* 关闭画面（= xiaozhi_camview_close，忽略返回值，保留旧接口名） */
 void xiaozhi_camview_stop(void);
+
+/* ---------------- 帧订阅（M5 录像 / M6 网页实时预览） ----------------
+ *
+ * 为什么需要它：摄像头同一时刻只能有一个"取帧者"，预览任务已经按
+ * XIAOZHI_CAMVIEW_FULL_FPS 每帧 camera_grab()。录像和 HTTP 流如果各自再 grab，
+ * 就会互相抢帧、把已验收的 10fps 预览拖到 5fps。
+ * 这里让预览任务把**同一帧 JPEG** 在回调里分发出去（零额外取帧），
+ * 订阅者只做内存拷贝，绝不能阻塞（回调在预览任务上下文同步执行）。
+ *
+ * 生命周期：只在监控模式（预览任务运行）期间有效；未注册任何订阅者时零开销。
+ * 槽位固定 2 个，互不干扰：录像用 0、网页流用 1。 */
+#define XIAOZHI_CAMVIEW_TAP_SLOTS    2
+#define XIAOZHI_CAMVIEW_TAP_RECORDER 0 /* M5 录像 */
+#define XIAOZHI_CAMVIEW_TAP_STREAM   1 /* M6 网页 MJPEG */
+
+typedef void (*xiaozhi_camview_frame_cb_t)(const uint8_t *jpeg, size_t len, int w, int h, void *ctx);
+
+/* 注册/注销订阅者（cb=NULL 表示注销该槽位）；线程安全，可在任意任务调用。
+ * 仅在帧格式为 JPEG 时回调（RGB565 帧无法直接落盘/推流）。 */
+esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb, void *ctx);

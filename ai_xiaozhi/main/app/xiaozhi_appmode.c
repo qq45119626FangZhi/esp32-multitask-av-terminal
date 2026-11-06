@@ -19,6 +19,10 @@
 #define XIAOZHI_APPMODE_QUEUE_LEN  8
 #define XIAOZHI_APPMODE_SEND_TMO_MS 100
 
+/* 每个模式可挂接的钩子数量：一个业务模块占一格（例如监控模式 = 预览 + 录像）。
+ * 进入按注册顺序执行，退出按相反顺序执行，保证"后来的先释放"。 */
+#define XIAOZHI_APPMODE_MAX_OPS    4
+
 typedef struct {
     xiaozhi_mode_t mode;
     xiaozhi_mode_src_t src;
@@ -32,7 +36,8 @@ static const char *s_mode_titles[XIAOZHI_MODE_MAX] = {"AI小智｜语音", "AI�
 static const char *s_src_names[] = {"boot", "button", "voice", "remote", "timeout"};
 
 static xiaozhi_mode_t s_mode = XIAOZHI_MODE_VOICE;
-static xiaozhi_mode_ops_t s_ops[XIAOZHI_MODE_MAX];
+static xiaozhi_mode_ops_t s_ops[XIAOZHI_MODE_MAX][XIAOZHI_APPMODE_MAX_OPS];
+static int s_ops_count[XIAOZHI_MODE_MAX];
 static QueueHandle_t s_req_queue = NULL;
 static bool s_inited = false;
 
@@ -73,9 +78,10 @@ static bool xiaozhi_appmode_name_to_mode(const char *name, xiaozhi_mode_t *out)
 static void xiaozhi_appmode_log_ops(void)
 {
     for (int i = 0; i < XIAOZHI_MODE_MAX; i++) {
-        if (s_ops[i].on_enter || s_ops[i].on_exit || s_ops[i].on_trigger) {
-            ESP_LOGI(TAG, "handler registered: %s (enter=%d exit=%d trigger=%d)", s_mode_names[i],
-                     s_ops[i].on_enter != NULL, s_ops[i].on_exit != NULL, s_ops[i].on_trigger != NULL);
+        for (int k = 0; k < s_ops_count[i]; k++) {
+            const xiaozhi_mode_ops_t *op = &s_ops[i][k];
+            ESP_LOGI(TAG, "handler registered: %s #%d (enter=%d exit=%d trigger=%d)", s_mode_names[i], k,
+                     op->on_enter != NULL, op->on_exit != NULL, op->on_trigger != NULL);
         }
     }
 }
@@ -93,25 +99,31 @@ static void xiaozhi_appmode_apply(xiaozhi_mode_t mode, xiaozhi_mode_src_t src)
     /* 已处于目标模式：只转发 trigger（例如门铃被再次按下） */
     if (mode == s_mode) {
         ESP_LOGI(TAG, "mode %s already active (src=%s)", s_mode_names[mode], xiaozhi_appmode_src_name(src));
-        if (s_ops[mode].on_trigger != NULL) {
-            s_ops[mode].on_trigger(mode, src, s_ops[mode].ctx);
+        for (int k = 0; k < s_ops_count[mode]; k++) {
+            if (s_ops[mode][k].on_trigger != NULL) {
+                s_ops[mode][k].on_trigger(mode, src, s_ops[mode][k].ctx);
+            }
         }
         return;
     }
 
     xiaozhi_mode_t old_mode = s_mode;
 
-    /* 1. 先退出旧模式，释放摄像头/SD 等资源 */
-    if (s_ops[old_mode].on_exit != NULL) {
-        s_ops[old_mode].on_exit(old_mode, s_ops[old_mode].ctx);
+    /* 1. 先退出旧模式，释放摄像头/SD 等资源（倒序 = 后注册的先释放） */
+    for (int k = s_ops_count[old_mode] - 1; k >= 0; k--) {
+        if (s_ops[old_mode][k].on_exit != NULL) {
+            s_ops[old_mode][k].on_exit(old_mode, s_ops[old_mode][k].ctx);
+        }
     }
 
     /* 2. 切换状态 */
     s_mode = mode;
 
-    /* 3. 再进入新模式，申请资源 */
-    if (s_ops[mode].on_enter != NULL) {
-        s_ops[mode].on_enter(mode, src, s_ops[mode].ctx);
+    /* 3. 再进入新模式，申请资源（正序 = 先预览后录像） */
+    for (int k = 0; k < s_ops_count[mode]; k++) {
+        if (s_ops[mode][k].on_enter != NULL) {
+            s_ops[mode][k].on_enter(mode, src, s_ops[mode][k].ctx);
+        }
     }
 
     ESP_LOGI(TAG, "mode: %s -> %s (src=%s)", s_mode_names[old_mode], s_mode_names[mode], xiaozhi_appmode_src_name(src));
@@ -149,6 +161,7 @@ void xiaozhi_appmode_init(void)
     s_inited = true;
 
     memset(s_ops, 0, sizeof(s_ops));
+    memset(s_ops_count, 0, sizeof(s_ops_count));
     s_mode = XIAOZHI_MODE_VOICE;
 
     s_req_queue = xQueueCreate(XIAOZHI_APPMODE_QUEUE_LEN, sizeof(xiaozhi_appmode_req_t));
@@ -172,7 +185,12 @@ esp_err_t xiaozhi_appmode_register(xiaozhi_mode_t mode, const xiaozhi_mode_ops_t
     if (mode < 0 || mode >= XIAOZHI_MODE_MAX || ops == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    s_ops[mode] = *ops;
+    if (s_ops_count[mode] >= XIAOZHI_APPMODE_MAX_OPS) {
+        ESP_LOGE(TAG, "mode %s ops full (%d), register rejected", s_mode_names[mode], XIAOZHI_APPMODE_MAX_OPS);
+        return ESP_ERR_NO_MEM;
+    }
+    s_ops[mode][s_ops_count[mode]] = *ops;
+    s_ops_count[mode]++;
     xiaozhi_appmode_log_ops();
     return ESP_OK;
 }
