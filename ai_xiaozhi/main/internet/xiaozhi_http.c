@@ -461,6 +461,128 @@ static esp_err_t list_handler(httpd_req_t *req)
     return err;
 }
 
+/* ---------------- 目录 JSON（给安卓 App 用） ---------------- */
+
+static void http_json_escape(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    if (cap == 0) {
+        return;
+    }
+    for (const char *p = src; *p != '\0' && o + 8 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            dst[o++] = '\\';
+            dst[o++] = (char)c;
+        } else if (c == '\n') {
+            dst[o++] = '\\';
+            dst[o++] = 'n';
+        } else if (c == '\r') {
+            dst[o++] = '\\';
+            dst[o++] = 'r';
+        } else if (c == '\t') {
+            dst[o++] = '\\';
+            dst[o++] = 't';
+        } else if (c < 0x20) {
+            o += (size_t)snprintf(dst + o, cap - o, "\\u%04x", (unsigned)c);
+        } else {
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static esp_err_t http_json_entry(httpd_req_t *req, const char *name, const char *rel,
+                                 bool is_dir, uint64_t size, bool *first)
+{
+    char esc_name[256];
+    char esc_rel[640];
+    http_json_escape(name, esc_name, sizeof(esc_name));
+    http_json_escape(rel, esc_rel, sizeof(esc_rel));
+    esp_err_t err = http_chunk_printf(req,
+                                      "%s{\"name\":\"%s\",\"path\":\"%s\",\"dir\":%s,\"size\":%llu}",
+                                      *first ? "" : ",", esc_name, esc_rel,
+                                      is_dir ? "true" : "false", (unsigned long long)size);
+    *first = false;
+    return err;
+}
+
+/* GET /api/list?dir=<相对路径> -> [{name,path,dir,size}, ...]（先目录后文件）
+ * 安卓 App 的文件浏览页用它；网页仍用 /list 的 HTML 页面。 */
+static esp_err_t api_list_handler(httpd_req_t *req)
+{
+    char query[256];
+    char raw[192];
+    char rel[192] = "";
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "dir", raw, sizeof(raw)) == ESP_OK) {
+        if (!http_url_decode(raw, rel, sizeof(rel)) || (rel[0] != '\0' && !http_path_ok(rel))) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"error\":\"bad path\"}");
+        }
+    }
+
+    char full[220];
+    http_full_path(full, sizeof(full), rel);
+    DIR *d = opendir(full);
+    if (d == NULL) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_sendstr(req, "[]");
+    }
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    esp_err_t err = httpd_resp_send_chunk(req, "[", 1);
+    bool first = true;
+    for (int pass = 0; pass < 2 && err == ESP_OK; pass++) {
+        rewinddir(d);
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+
+            char child_rel[512];
+            if (rel[0] == '\0') {
+                snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name);
+            } else {
+                snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, ent->d_name);
+            }
+
+            char child_full[576];
+            http_full_path(child_full, sizeof(child_full), child_rel);
+
+            struct stat st;
+            if (stat(child_full, &st) != 0) {
+                continue;
+            }
+
+            bool is_dir = S_ISDIR(st.st_mode);
+            if ((pass == 0) != is_dir) {
+                continue;
+            }
+            err = http_json_entry(req, ent->d_name, child_rel, is_dir, (uint64_t)st.st_size, &first);
+            if (err != ESP_OK) {
+                break;
+            }
+        }
+    }
+
+    closedir(d);
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, "]", 1);
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, NULL, 0);
+    }
+    return err;
+}
+
 /* ---------------- 文件下载 ---------------- */
 
 static esp_err_t download_handler(httpd_req_t *req)
@@ -843,7 +965,7 @@ esp_err_t xiaozhi_http_init(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = XIAOZHI_HTTP_PORT;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 10;
     config.max_open_sockets = XIAOZHI_HTTP_MAX_SOCKETS;
     config.lru_purge_enable = true;
 
@@ -871,6 +993,7 @@ esp_err_t xiaozhi_http_init(void)
     static const httpd_uri_t uri_list = {.uri = "/list", .method = HTTP_GET, .handler = list_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_dl = {.uri = "/download", .method = HTTP_GET, .handler = download_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_status = {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL};
+    static const httpd_uri_t uri_api_list = {.uri = "/api/list", .method = HTTP_GET, .handler = api_list_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_mode = {.uri = "/api/mode", .method = HTTP_GET, .handler = mode_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_stream = {.uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL};
 
@@ -879,6 +1002,7 @@ esp_err_t xiaozhi_http_init(void)
     (void)httpd_register_uri_handler(s_server, &uri_list);
     (void)httpd_register_uri_handler(s_server, &uri_dl);
     (void)httpd_register_uri_handler(s_server, &uri_status);
+    (void)httpd_register_uri_handler(s_server, &uri_api_list);
     (void)httpd_register_uri_handler(s_server, &uri_mode);
     (void)httpd_register_uri_handler(s_server, &uri_stream);
 
