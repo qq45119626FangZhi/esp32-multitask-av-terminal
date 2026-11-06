@@ -1,4 +1,5 @@
 #include "xiaozhi_active.h"
+#include "xiaozhi_appmode.h"
 
 void gen_uuid(char *out);
 esp_err_t _http_event_handler(esp_http_client_event_t *evt);
@@ -234,7 +235,9 @@ void xiaozhi_active_parse_json(char *json_data)
   {
     ESP_LOGI(TAG, "设备已激活");
     xiaozhi_handle.is_activated = true;
-    xiaozhi_lvgl_set_title("AI小智");
+    // 标题由 appmode 统一维护：默认语音模式显示 "AI小智｜语音"，
+    // 若激活期间已切到其它模式，这里也不会把标题改错
+    xiaozhi_appmode_refresh_ui();
     xiaozhi_lvgl_set_emoji("happy");
     xiaozhi_lvgl_set_text("你好,我是小智");
   }

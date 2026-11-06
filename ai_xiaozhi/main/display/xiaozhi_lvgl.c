@@ -14,6 +14,10 @@ extern esp_lcd_panel_io_handle_t io_handle;
 extern const lv_font_t font_puhui_14_1;
 extern const lv_font_t font_puhui_16_4;
 extern const lv_font_t font_puhui_20_4;
+/* LVGL 内置字体（sdkconfig 中启用）：montserrat_14 含 LV_SYMBOL_WIFI 图标，
+ * montserrat_12 用作时间标签的“小字号”（只有数字/符号，无需中文字形） */
+extern const lv_font_t lv_font_montserrat_14;
+extern const lv_font_t lv_font_montserrat_12;
 
 static lv_display_t *lvgl_disp = NULL;
 
@@ -25,6 +29,16 @@ lv_obj_t *emoji_label = NULL;
 lv_obj_t *text_label = NULL;
 /* 标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"），未授时显示 "--" */
 lv_obj_t *datetime_label = NULL;
+/* 标题栏最右侧的 WiFi 状态图标（不显示文字，靠颜色区分连接中/已连接/失败） */
+lv_obj_t *wifi_label = NULL;
+
+/* 标题栏右侧布局：WiFi 图标固定占位宽度（14px 字体下 wifi 图标约 14px），
+ * 宽度写死可让左侧时间标签的位置固定，状态切换时不会跳动 */
+#define XIAOZHI_LVGL_WIFI_ICON_W 18
+#define XIAOZHI_LVGL_TITLE_PAD   4
+
+/* WiFi 状态的缓存：wifi 事件可能早于界面创建（或界面重建），先记住状态 */
+static xiaozhi_wifi_state_t s_wifi_state = XIAOZHI_WIFI_STATE_CONNECTING;
 
 typedef struct {
     char *name;
@@ -149,6 +163,24 @@ void xiaozhi_lvgl_delete_qrcode(void)
     lvgl_port_unlock();
 }
 
+/* 按缓存的状态刷新 WiFi 图标的颜色（调用前须已持有 LVGL 锁）
+ * 只显示 wifi 小图标、不再显示文字，状态用颜色区分：
+ * 灰=连接中/未知，绿=已连接，红=失败/断开 */
+static void xiaozhi_lvgl_wifi_apply(void)
+{
+    if (wifi_label == NULL) {
+        return;
+    }
+    uint32_t color = 0x8A8A8A; /* 灰：连接中/未知 */
+    if (s_wifi_state == XIAOZHI_WIFI_STATE_CONNECTED) {
+        color = 0x1BA034; /* 绿：连接成功 */
+    } else if (s_wifi_state == XIAOZHI_WIFI_STATE_FAILED) {
+        color = 0xE53935; /* 红：连接失败/断开 */
+    }
+    lv_label_set_text(wifi_label, LV_SYMBOL_WIFI);
+    lv_obj_set_style_text_color(wifi_label, lv_color_hex(color), 0);
+}
+
 /* 默认显示界面 */
 void xiaozhi_lvgl_show_init(void)
 {
@@ -171,16 +203,32 @@ void xiaozhi_lvgl_show_init(void)
     title_label = lv_label_create(title_container);
     // 设置字体
     lv_obj_set_style_text_font(title_label, &font_puhui_14_1, 0);
-    // 设置label的文本
-    lv_label_set_text(title_label, "AI小智");
-    // 标题靠左、时间靠右，两者共用 320x30 的标题条，互不遮挡
+    // 设置label的文本（默认进入语音模式，标题与 appmode 的语音模式标题一致）
+    lv_label_set_text(title_label, "AI小智｜语音");
+    // 标题靠左，时间/WiFi 标识靠右，共用 320x30 的标题条，互不遮挡
     lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 6, 0);
+
+    // ! 标题栏最右侧的 WiFi 状态图标（时间标签排在它左边）
+    wifi_label = lv_label_create(title_container);
+    // montserrat_14 内含 LV_SYMBOL_WIFI 图标字形，只显示图标不显示文字
+    lv_obj_set_style_text_font(wifi_label, &lv_font_montserrat_14, 0);
+    // 固定宽度 + 右对齐，状态切换时图标位置不跳动，也不换行溢出标题条
+    lv_obj_set_width(wifi_label, XIAOZHI_LVGL_WIFI_ICON_W);
+    lv_obj_set_style_text_align(wifi_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(wifi_label, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_align(wifi_label, LV_ALIGN_RIGHT_MID, -XIAOZHI_LVGL_TITLE_PAD, 0);
 
     // ! 标题栏右侧的北京时间（由 xiaozhi_time 每秒刷新，未授时显示 "--"）
     datetime_label = lv_label_create(title_container);
-    lv_obj_set_style_text_font(datetime_label, &font_puhui_14_1, 0);
+    // 时间用更小的 12px 字体（纯数字/符号，不需要中文字形），给标题留出空间
+    lv_obj_set_style_text_font(datetime_label, &lv_font_montserrat_12, 0);
     lv_label_set_text(datetime_label, "--");
-    lv_obj_align(datetime_label, LV_ALIGN_RIGHT_MID, -4, 0);
+    // 排在 WiFi 图标左侧，两者之间留 XIAOZHI_LVGL_TITLE_PAD 的间隔
+    lv_obj_align(datetime_label, LV_ALIGN_RIGHT_MID,
+                 -(XIAOZHI_LVGL_TITLE_PAD * 2 + XIAOZHI_LVGL_WIFI_ICON_W), 0);
+
+    // 按缓存状态先渲染一次（配网/WiFi 事件可能早于界面创建完成）
+    xiaozhi_lvgl_wifi_apply();
 
     // ! emoji区域
     // 创建label标签
@@ -262,6 +310,25 @@ void xiaozhi_lvgl_set_datetime(const char *datetime)
     // 上锁
     lvgl_port_lock(0);
     lv_label_set_text(datetime_label, datetime);
+    // 解锁
+    lvgl_port_unlock();
+}
+
+/* 更新标题栏最右侧的 WiFi 状态标识（由 xiaozhi_wifi 的 wifi/ip 事件驱动） */
+void xiaozhi_lvgl_set_wifi_state(xiaozhi_wifi_state_t state)
+{
+    if (state != XIAOZHI_WIFI_STATE_CONNECTING && state != XIAOZHI_WIFI_STATE_CONNECTED &&
+        state != XIAOZHI_WIFI_STATE_FAILED) {
+        return;
+    }
+    // 先缓存状态：界面未初始化（wifi_label 还没创建）时也要记下来，show_init 会补显示
+    s_wifi_state = state;
+    if (wifi_label == NULL) {
+        return;
+    }
+    // 上锁
+    lvgl_port_lock(0);
+    xiaozhi_lvgl_wifi_apply();
     // 解锁
     lvgl_port_unlock();
 }

@@ -165,9 +165,13 @@ static void event_handler(void *arg, esp_event_base_t event_base,
   {
     // 发起链接
     esp_wifi_connect();
+    // 标题栏 WiFi 标识：连接中
+    xiaozhi_lvgl_set_wifi_state(XIAOZHI_WIFI_STATE_CONNECTING);
   }
   else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
   {
+    // 标题栏 WiFi 标识：失败/断开（重连成功后会由 GOT_IP 改回“已连接”）
+    xiaozhi_lvgl_set_wifi_state(XIAOZHI_WIFI_STATE_FAILED);
     // 自动重连
     if (s_retry_num < 5)
     {
@@ -181,6 +185,8 @@ static void event_handler(void *arg, esp_event_base_t event_base,
   {
     ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
     ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+    // 标题栏 WiFi 标识：连接成功
+    xiaozhi_lvgl_set_wifi_state(XIAOZHI_WIFI_STATE_CONNECTED);
     // ! 删除配网的二维码
     xiaozhi_lvgl_delete_qrcode();
     s_retry_num = 0;
