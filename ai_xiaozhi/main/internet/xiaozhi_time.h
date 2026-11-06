@@ -33,9 +33,7 @@
 #define XIAOZHI_TIME_SYNC_TIMEOUT_MS    15000
 #define XIAOZHI_TIME_SYNC_RETRY         2
 
-/* 秒刷新任务：core0 / prio2（低于语音链路与控制任务），栈内部 RAM */
-#define XIAOZHI_TIME_TASK_STACK         4096
-#define XIAOZHI_TIME_TASK_PRIO          2
+/* 秒刷新任务：core0（栈与优先级统一见 xiaozhi_common.h，栈由 xiaozhi_task_create 放 PSRAM） */
 #define XIAOZHI_TIME_TASK_CORE          0
 
 /* 启动校时（非阻塞，内部建任务；重复调用只有第一次生效） */

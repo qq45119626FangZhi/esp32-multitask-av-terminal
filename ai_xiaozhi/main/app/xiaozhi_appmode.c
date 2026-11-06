@@ -8,13 +8,12 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include "xiaozhi_common.h"
 #include "xiaozhi_lvgl.h"
 #include "xiaozhi_ws.h"
 
 #define TAG "appmode"
 
-#define XIAOZHI_APPMODE_TASK_STACK 4096
-#define XIAOZHI_APPMODE_TASK_PRIO  4
 #define XIAOZHI_APPMODE_TASK_CORE  0 /* 语音链路占满 core1，仲裁任务放 core0 */
 #define XIAOZHI_APPMODE_QUEUE_LEN  8
 #define XIAOZHI_APPMODE_SEND_TMO_MS 100
@@ -170,8 +169,8 @@ void xiaozhi_appmode_init(void)
         return;
     }
 
-    BaseType_t ret = xTaskCreatePinnedToCore(xiaozhi_appmode_task, "appmode", XIAOZHI_APPMODE_TASK_STACK, NULL,
-                                             XIAOZHI_APPMODE_TASK_PRIO, NULL, XIAOZHI_APPMODE_TASK_CORE);
+    BaseType_t ret = xiaozhi_task_create(xiaozhi_appmode_task, "appmode", XIAOZHI_STACK_4K, NULL, XIAOZHI_PRIO_HIGH,
+                                         NULL, XIAOZHI_APPMODE_TASK_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "create task failed");
         return;

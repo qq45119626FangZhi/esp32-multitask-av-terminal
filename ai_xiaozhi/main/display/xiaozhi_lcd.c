@@ -1,5 +1,7 @@
 #include "xiaozhi_lcd.h"
 
+#include "esp_heap_caps.h"
+
 #define LCD_HOST SPI2_HOST
 #define PARALLEL_LINES 16
 #define EXAMPLE_LCD_PIXEL_CLOCK_HZ (20 * 1000 * 1000)
@@ -130,8 +132,12 @@ void xiaozhi_lcd_show(uint8_t *pixels)
 /* 封装用于显示图片的方法 */
 void xiaozhi_lcd_show_image(void)
 {
-  // 对图片进行取模
-  uint8_t *pixels = calloc(IMAGE_H * IMAGE_W, sizeof(uint16_t));
+  // 对图片进行取模（解码缓冲放 PSRAM：QVGA RGB565 约 150KB，别占内部 RAM）
+  uint8_t *pixels = (uint8_t *)heap_caps_calloc(1, (size_t)IMAGE_H * IMAGE_W * sizeof(uint16_t),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (pixels == NULL) {
+    pixels = (uint8_t *)calloc(IMAGE_H * IMAGE_W, sizeof(uint16_t));
+  }
   // JPEG decode config
   esp_jpeg_image_cfg_t jpeg_cfg = {
       .indata = (uint8_t *)image_jpg_start,

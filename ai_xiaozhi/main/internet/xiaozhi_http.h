@@ -52,13 +52,9 @@
 /* 下载分块大小 */
 #define XIAOZHI_HTTP_TX_CHUNK        4096
 
-/* MJPEG 发送任务：core0 / 优先级 3（与预览同级，低于语音 5）
- * 栈优先放 PSRAM（CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y，与 main.c 的
- * xiaozhi_ws_send_audio_task 用法一致），把内部 RAM 留给 httpd 任务。 */
-#define XIAOZHI_HTTP_STREAM_STACK    5120
-#define XIAOZHI_HTTP_STREAM_PRIO     3
+/* MJPEG 发送任务：core0（栈与优先级统一见 xiaozhi_common.h 的
+ * xiaozhi_task_stack_t / xiaozhi_task_prio_t，栈由 xiaozhi_task_create 放 PSRAM） */
 #define XIAOZHI_HTTP_STREAM_CORE     0
-#define XIAOZHI_HTTP_STREAM_STACK_PSRAM 1
 
 /* 初始化（WiFi 拿到 IP 之后调用一次；重复调用幂等）。
  * 失败不影响语音/录像等其它功能。 */

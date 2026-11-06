@@ -1,5 +1,7 @@
 #include "xiaozhi_recorder.h"
 
+#include "xiaozhi_common.h"
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -98,6 +100,9 @@ static bool s_event = false;
 static volatile int64_t s_deadline_us = 0;
 static volatile int64_t s_retry_at_us = 0;
 static char s_prefix[32] = "REC";
+/* true = s_prefix 已经是完整文件名主体（门铃事件 ID，自带 EVT_<时间>），
+ * false = s_prefix 只是前缀，命名时还要拼时间戳（连续录像 "REC_<时间>"）。 */
+static bool s_base_from_id = false;
 static uint32_t s_slice_ms = XIAOZHI_REC_SLICE_MS;
 
 /* 当前文件 */
@@ -454,23 +459,35 @@ static esp_err_t avi_close(rec_avi_t *a)
 /* 文件命名                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/* 生成目录 + 文件路径：/sdcard/DCIM/<日期>/<prefix>_<时间>.avi
+/* 生成目录 + 文件路径：/sdcard/DCIM/<日期>/<文件名主体>.avi
+ *   连续录像：REC_<YYYYMMDD_HHMMSS>.avi
+ *   事件录像：直接沿用门铃事件 ID（EVT_<YYYYMMDD_HHMMSS>.avi），不再拼时间戳
  * 未授时落 /sdcard/DCIM/BOOT/，绝不写 1970 的假时间 */
 static void rec_build_path(char *dir, size_t dir_len, char *path, size_t path_len)
 {
     char base[64];
     time_t now = time(NULL);
     struct tm tm_now;
+    bool synced = (now >= 1700000000) && (localtime_r(&now, &tm_now) != NULL);
 
-    if (now >= 1700000000 && localtime_r(&now, &tm_now) != NULL) {
+    if (synced) {
         char day[16];
-        char ts[24];
         strftime(day, sizeof(day), "%Y-%m-%d", &tm_now);
-        strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_now);
         snprintf(dir, dir_len, "%s/DCIM/%s", XIAOZHI_SD_MOUNT_POINT, day);
-        snprintf(base, sizeof(base), "%s_%s", s_prefix, ts);
     } else {
         snprintf(dir, dir_len, "%s/DCIM/BOOT", XIAOZHI_SD_MOUNT_POINT);
+    }
+
+    if (s_base_from_id) {
+        /* 事件录像：s_prefix 是门铃的 event_id（EVT_YYYYMMDD_HHMMSS 或 EVT_BOOT_<秒>），
+         * 本身已含时间，再拼一次就会得到
+         * EVT_20261106_191500_20261106_191500.avi 这种重复文件名 */
+        snprintf(base, sizeof(base), "%s", s_prefix);
+    } else if (synced) {
+        char ts[24];
+        strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_now);
+        snprintf(base, sizeof(base), "%s_%s", s_prefix, ts);
+    } else {
         snprintf(base, sizeof(base), "%s_BOOT_%lu", s_prefix,
                  (unsigned long)(esp_timer_get_time() / 1000000));
     }
@@ -959,8 +976,10 @@ esp_err_t xiaozhi_recorder_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    if (xTaskCreatePinnedToCore(rec_task, "recorder", XIAOZHI_REC_TASK_STACK, NULL, XIAOZHI_REC_TASK_PRIO, &s_task,
-                                XIAOZHI_REC_TASK_CORE) != pdPASS) {
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM）。
+     * 本任务只做 SD 卡 FATFS 读写，不调用会禁用 cache 的 flash 操作，PSRAM 栈安全。 */
+    if (xiaozhi_task_create(rec_task, "recorder", XIAOZHI_STACK_6K, NULL, XIAOZHI_PRIO_LOW, &s_task,
+                            XIAOZHI_REC_TASK_CORE) != pdPASS) {
         ESP_LOGE(TAG, "create task failed");
         return ESP_ERR_NO_MEM;
     }
@@ -1015,6 +1034,7 @@ esp_err_t xiaozhi_recorder_start_continuous(void)
 
     strncpy(s_prefix, "REC", sizeof(s_prefix) - 1);
     s_prefix[sizeof(s_prefix) - 1] = '\0';
+    s_base_from_id = false; /* 连续录像要自己拼时间戳：REC_<时间>.avi */
     s_event = false;
     s_deadline_us = 0;
     s_slice_ms = XIAOZHI_REC_SLICE_MS;
@@ -1054,6 +1074,8 @@ esp_err_t xiaozhi_recorder_start_event(const char *event_id, uint32_t duration_m
 
     strncpy(s_prefix, (event_id != NULL && event_id[0] != '\0') ? event_id : "EVT", sizeof(s_prefix) - 1);
     s_prefix[sizeof(s_prefix) - 1] = '\0';
+    /* 门铃 event_id 已含时间（EVT_<YYYYMMDD_HHMMSS>），直接作为文件名主体 */
+    s_base_from_id = true;
 
     s_event = true;
     s_slice_ms = duration_ms; /* 事件录像不切片，录完即止 */

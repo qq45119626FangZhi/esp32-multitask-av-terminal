@@ -1,5 +1,7 @@
 #include "xiaozhi_audio_decoder.h"
 
+#include "xiaozhi_common.h"
+
 /* 解码器的任务 */
 void xiaozhi_audio_decoder_task(void *pvParameters);
 
@@ -15,7 +17,7 @@ void xiaozhi_audio_decoder_init(void)
   esp_opus_dec_open(&opus_cfg, sizeof(opus_cfg), &decoder_handle);
 
   // 注册解码器的任务
-  xTaskCreatePinnedToCoreWithCaps(xiaozhi_audio_decoder_task, "xiaozhi_audio_decoder_task", 32 * 1024, NULL, 5, NULL, 1, MALLOC_CAP_SPIRAM);
+  xiaozhi_task_create(xiaozhi_audio_decoder_task, "xiaozhi_audio_decoder_task", XIAOZHI_STACK_32K, NULL, XIAOZHI_PRIO_AUDIO, NULL, 1);
 }
 
 /* 解码器的任务 */

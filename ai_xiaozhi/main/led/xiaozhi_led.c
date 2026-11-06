@@ -1,5 +1,7 @@
 #include "xiaozhi_led.h"
 
+#include "xiaozhi_common.h"
+
 #if XIAOZHI_LED_ENABLE
 
 #include "freertos/FreeRTOS.h"
@@ -8,6 +10,7 @@
 
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_tx.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 
@@ -29,8 +32,7 @@
 /* 每个灯珠 24 bit，额外 1 个 symbol 余量 */
 #define XIAOZHI_LED_SYMBOLS    (XIAOZHI_LED_COUNT * 24 + 1)
 
-#define XIAOZHI_LED_TASK_STACK 2560
-#define XIAOZHI_LED_TASK_PRIO  2
+/* 栈与优先级统一见 xiaozhi_common.h 的 xiaozhi_task_stack_t / xiaozhi_task_prio_t */
 #define XIAOZHI_LED_TASK_CORE  0 /* core1 留给语音链路 */
 
 static rmt_channel_handle_t s_chan = NULL;
@@ -184,9 +186,9 @@ esp_err_t xiaozhi_led_init(void)
              XIAOZHI_LED_COUNT, XIAOZHI_LED_GPIO, (unsigned)(XIAOZHI_LED_CAMERA_INDEX + 2));
 
 #if XIAOZHI_LED_FOLLOW_CAMVIEW
-    BaseType_t ok = xTaskCreatePinnedToCore(xiaozhi_led_follow_task, "led_follow", XIAOZHI_LED_TASK_STACK, NULL,
-                                            XIAOZHI_LED_TASK_PRIO, NULL, XIAOZHI_LED_TASK_CORE);
-    if (ok != pdPASS) {
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
+    if (xiaozhi_task_create(xiaozhi_led_follow_task, "led_follow", XIAOZHI_STACK_2K5, NULL, XIAOZHI_PRIO_LOW, NULL,
+                            XIAOZHI_LED_TASK_CORE) != pdPASS) {
         ESP_LOGE(TAG, "create follow task failed (LED stays off)");
     }
 #endif

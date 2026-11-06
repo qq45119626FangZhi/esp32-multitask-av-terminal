@@ -9,6 +9,8 @@
  * SD 卡存储（M1）
  *   1. SDMMC 1-bit 挂载：CLK=GPIO14 / CMD=GPIO13 / D0=GPIO15
  *      （无 CD 检测脚、无 DAT3 上拉，只能靠挂载/读写失败判断拔卡）
+ *      时钟 20MHz；挂载失败自动降频重试（20→10→5MHz，成功后保持该档，
+ *      卸载/拔卡后回到最高档重探），见 xiaozhi_sdcard.c 的 XIAOZHI_SD_FREQ_FALLBACK
  *   2. 上电自动挂载 + 5s 周期守护（拔卡后自动重挂载），挂载日志含容量与写速
  *   3. 目录约定（见 Doc/整体规划.md 4.2）：
  *        /sdcard/DCIM/2026-11-05/EVT_XXXX.avi | SNAP_XXXX.jpg
@@ -55,9 +57,15 @@ esp_err_t xiaozhi_sdcard_unmount(void);
 /* 是否已挂载可用（读写前先判断，未挂载时不要调用文件接口） */
 bool xiaozhi_sdcard_ready(void);
 
-/* 容量统计（字节）；未挂载返回 0 */
+/* 容量统计（字节）；未挂载返回 0（会同步做一次 FATFS 查询，勿在 HTTP 任务里高频调用） */
 uint64_t xiaozhi_sdcard_total_bytes(void);
 uint64_t xiaozhi_sdcard_free_bytes(void);
+
+/* 容量缓存（非阻塞）：由挂载流程和 5 s 守护任务刷新，HTTP 等任务直接读，
+ * 避免卡异常时在 httpd 任务里阻塞 FATFS 把网页服务卡死。 */
+bool xiaozhi_sdcard_cache_ready(void);
+uint64_t xiaozhi_sdcard_free_bytes_cached(void);
+uint64_t xiaozhi_sdcard_total_bytes_cached(void);
 
 /* 确保目录存在（自动建父目录不做，path 的父目录必须已存在） */
 esp_err_t xiaozhi_sdcard_ensure_dir(const char *path);

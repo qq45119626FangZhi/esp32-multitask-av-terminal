@@ -83,9 +83,7 @@
 #define XIAOZHI_REC_W                   320
 #define XIAOZHI_REC_H                   240
 
-/* 录像任务：core0 / 优先级 2（低于预览 3 与语音 5，避免抢 CPU） */
-#define XIAOZHI_REC_TASK_STACK          6144
-#define XIAOZHI_REC_TASK_PRIO           2
+/* 录像任务：core0（栈与优先级统一见 xiaozhi_common.h，栈由 xiaozhi_task_create 放 PSRAM） */
 #define XIAOZHI_REC_TASK_CORE           0
 
 /* ---------------- 对外 API ---------------- */

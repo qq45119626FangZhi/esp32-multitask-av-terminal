@@ -1,5 +1,7 @@
 #include "xiaozhi_doorbell.h"
 
+#include "xiaozhi_common.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,8 +27,7 @@
 #define TAG "doorbell"
 
 /* 任务/队列参数：门铃任务只做"响铃 + 记账 + 调录像钩子"，放 core0 避让语音链路 */
-#define XIAOZHI_DOORBELL_TASK_STACK 4096
-#define XIAOZHI_DOORBELL_TASK_PRIO  3
+/* 栈与优先级统一见 xiaozhi_common.h 的 xiaozhi_task_stack_t / xiaozhi_task_prio_t */
 #define XIAOZHI_DOORBELL_TASK_CORE  0
 #define XIAOZHI_DOORBELL_QUEUE_LEN  4
 #define XIAOZHI_DOORBELL_IDLE_MS    200
@@ -406,9 +407,10 @@ void xiaozhi_doorbell_init(void)
         return;
     }
 
-    BaseType_t ret = xTaskCreatePinnedToCore(xiaozhi_doorbell_task, "doorbell", XIAOZHI_DOORBELL_TASK_STACK, NULL,
-                                             XIAOZHI_DOORBELL_TASK_PRIO, NULL, XIAOZHI_DOORBELL_TASK_CORE);
-    if (ret != pdPASS) {
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM）。
+     * 本任务只做提示音播放与 SD 上的事件日志追加，PSRAM 栈安全。 */
+    if (xiaozhi_task_create(xiaozhi_doorbell_task, "doorbell", XIAOZHI_STACK_4K, NULL, XIAOZHI_PRIO_NORMAL, NULL,
+                            XIAOZHI_DOORBELL_TASK_CORE) != pdPASS) {
         ESP_LOGE(TAG, "create task failed");
         return;
     }

@@ -1,5 +1,7 @@
 #include "xiaozhi_camview.h"
 
+#include "xiaozhi_common.h"
+
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -8,6 +10,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "esp_lvgl_port.h"
 #include "jpeg_decoder.h"
@@ -20,9 +23,8 @@
 
 #if XIAOZHI_CAMVIEW_ENABLE && XIAOZHI_CAM_ENABLE
 
-/* 预览任务：core0 / 优先级 3（低于语音链路的 5，避免抢占 AFE/opus） */
-#define CAMVIEW_TASK_STACK   8192
-#define CAMVIEW_TASK_PRIO    3
+/* 预览任务：core0 / 优先级 3（低于语音链路的 5，避免抢占 AFE/opus）
+ * 栈与优先级统一见 xiaozhi_common.h 的 xiaozhi_task_stack_t / xiaozhi_task_prio_t */
 #define CAMVIEW_TASK_CORE    0
 #define CAMVIEW_TASK_NAME    "cam_preview"
 
@@ -219,12 +221,18 @@ static void camview_task(void *arg)
     const TickType_t idle_ticks = pdMS_TO_TICKS(1000 / fps);
     uint32_t fail_count = 0;
 
+    /* 每 5 s 打一行统计：区分"帧没来(grab)"、"帧来了但解不开(dec)"、"解开了但没画(show)"，
+     * 出黑屏时看这一行就能定位卡在哪一环，不必再靠猜。 */
+    int64_t stat_us = esp_timer_get_time();
+    uint32_t stat_grab = 0, stat_show = 0, stat_dec = 0;
+
     ESP_LOGI(TAG, "preview task start: %dx%d @ %d fps%s", dst_w, dst_h, fps, s_fullscreen ? " (fullscreen)" : "");
 
     while (s_running) {
         camera_fb_t *fb = xiaozhi_camera_grab();
         if (fb == NULL) {
             fail_count++;
+            stat_grab++;
             if (fail_count == 1 || (fail_count % 20) == 0) {
                 ESP_LOGW(TAG, "grab failed (%u times)", (unsigned)fail_count);
             }
@@ -270,6 +278,7 @@ static void camview_task(void *arg)
                     src_h = out.height;
                     swap_bytes = false; /* 解码已转成本机小端 */
                 } else {
+                    stat_dec++;
                     ESP_LOGW(TAG, "jpeg decode failed: %s", esp_err_to_name(err));
                 }
             }
@@ -288,10 +297,22 @@ static void camview_task(void *arg)
                 xiaozhi_camstamp_draw(s_pix, dst_w, dst_h);
                 lv_obj_invalidate(s_img);
                 lvgl_port_unlock();
+                stat_show++;
             }
         }
 
         xiaozhi_camera_return(fb);
+
+        /* 5 s 一次统计：show 为 0 且 grab 一直涨 = 摄像头没出帧（cam_hal 层面）；
+         * grab 正常但 dec 在涨 = 解码失败；两者都正常但画面仍黑 = LVGL 侧问题。 */
+        if ((esp_timer_get_time() - stat_us) >= 5000000) {
+            ESP_LOGI(TAG, "stat: shown=%u grab_fail=%u dec_fail=%u", (unsigned)stat_show, (unsigned)stat_grab,
+                     (unsigned)stat_dec);
+            stat_us = esp_timer_get_time();
+            stat_show = 0;
+            stat_grab = 0;
+            stat_dec = 0;
+        }
 
         if (idle_ticks > 0) {
             vTaskDelay(idle_ticks);
@@ -406,6 +427,19 @@ esp_err_t xiaozhi_camview_open(bool fullscreen)
     if (s_img != NULL) {
         if (w == s_w && h == s_h) {
             xiaozhi_camview_set_visible(true);
+            s_running = true;
+            /* 视图对象还在、但预览任务已经不存在（上次 close 等任务/等 LVGL 锁超时提前返回，
+             * 或任务异常退出）时，必须补建任务；否则 is_open() 仍为 true、/stream 也能挂上，
+             * 却永远没有帧（实机表现：已连上但一直黑屏 + cam_hal 报 EV-VSYNC-OVF）。 */
+            if (s_task == NULL) {
+                if (xiaozhi_task_create(camview_task, CAMVIEW_TASK_NAME, XIAOZHI_STACK_8K, NULL, XIAOZHI_PRIO_NORMAL,
+                                        NULL, CAMVIEW_TASK_CORE) != pdPASS) {
+                    ESP_LOGE(TAG, "reopen: recreate preview task failed");
+                    s_running = false;
+                    return ESP_ERR_NO_MEM;
+                }
+                ESP_LOGW(TAG, "reopen: preview task was missing, recreated");
+            }
             return ESP_OK;
         }
         /* 尺寸/形态变化：整体重建，避免图像对象继续引用旧缓冲 */
@@ -463,10 +497,8 @@ esp_err_t xiaozhi_camview_open(bool fullscreen)
     s_running = true;
 
     if (s_task == NULL) {
-        BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(camview_task, CAMVIEW_TASK_NAME, CAMVIEW_TASK_STACK, NULL,
-                                                       CAMVIEW_TASK_PRIO, NULL, CAMVIEW_TASK_CORE,
-                                                       MALLOC_CAP_SPIRAM);
-        if (ok != pdPASS) {
+        if (xiaozhi_task_create(camview_task, CAMVIEW_TASK_NAME, XIAOZHI_STACK_8K, NULL, XIAOZHI_PRIO_NORMAL, NULL,
+                                CAMVIEW_TASK_CORE) != pdPASS) {
             ESP_LOGE(TAG, "create preview task failed");
             s_running = false;
             s_visible = false;

@@ -1,6 +1,7 @@
 idf_component_register(
   SRCS 
     "main.c"
+    "common/xiaozhi_common.c"
     "app/xiaozhi_appmode.c"
     "doorbell/xiaozhi_doorbell.c"
     "storage/xiaozhi_sdcard.c"

@@ -1,5 +1,7 @@
 #include "xiaozhi_sr.h"
 
+#include "xiaozhi_common.h"
+
 /* feed 数据的任务 */
 void xiaozhi_sr_feed_task(void *arg);
 /* fetch 数据的任务 */
@@ -37,8 +39,8 @@ void xiaozhi_sr_init(void)
   afe_data = afe_handle->create_from_config(afe_config);
 
   // 注册任务
-  xTaskCreatePinnedToCoreWithCaps(xiaozhi_sr_feed_task, "xiaozhi_sr_feed_task", 32 * 1024, NULL, 5, NULL, 1, MALLOC_CAP_SPIRAM);
-  xTaskCreatePinnedToCoreWithCaps(xiaozhi_sr_fetch_task, "xiaozhi_sr_fetch_task", 32 * 1024, NULL, 5, NULL, 1, MALLOC_CAP_SPIRAM);
+  xiaozhi_task_create(xiaozhi_sr_feed_task, "xiaozhi_sr_feed_task", XIAOZHI_STACK_32K, NULL, XIAOZHI_PRIO_AUDIO, NULL, 1);
+  xiaozhi_task_create(xiaozhi_sr_fetch_task, "xiaozhi_sr_fetch_task", XIAOZHI_STACK_32K, NULL, XIAOZHI_PRIO_AUDIO, NULL, 1);
 }
 
 /* feed 数据的任务 */

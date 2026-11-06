@@ -1,5 +1,7 @@
 #include "xiaozhi_sdcard.h"
 
+#include "xiaozhi_common.h"
+
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +14,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
@@ -28,11 +31,22 @@
 /* 1-bit 模式下的时钟：默认 20MHz（文档速率基线），需要提速改成 SDMMC_FREQ_HIGHSPEED */
 #define XIAOZHI_SD_FREQ_KHZ SDMMC_FREQ_DEFAULT
 
+/* 挂载失败自动降频重试：1 = 最高档失败后退半档，再失败退到 XIAOZHI_SD_FREQ_MIN_KHZ，
+ * 成功后保持该档（下次拔卡重插会从最高档重新试）。
+ * 现场依据：日志里出现
+ *   W (...) vfs_fat_sdmmc: failed to mount card (1)
+ *   E (...) vfs_fat_sdmmc: mount_to_vfs failed (0xffffffff).
+ * FRESULT=1 即 FR_DISK_ERR —— 说明 400kHz 识别阶段是通的（sdmmc_card_init 已成功，
+ * 卡在位），但升到 20MHz 读引导扇区出错，多为卡座接触/走线/供电造成的信号完整性
+ * 余量不足；降频通常立刻稳定。0 = 只用 XIAOZHI_SD_FREQ_KHZ 一档（旧行为）。 */
+#define XIAOZHI_SD_FREQ_FALLBACK 1
+#define XIAOZHI_SD_FREQ_MIN_KHZ  5000
+#define XIAOZHI_SD_FREQ_STEPS    3
+
 #define XIAOZHI_SD_MAX_FILES 8
 #define XIAOZHI_SD_ALLOC_UNIT (16 * 1024)
 
-#define XIAOZHI_SD_TASK_STACK 4096
-#define XIAOZHI_SD_TASK_PRIO  1
+/* 栈与优先级统一见 xiaozhi_common.h 的 xiaozhi_task_stack_t / xiaozhi_task_prio_t */
 #define XIAOZHI_SD_TASK_CORE  0 /* 语音链路占满 core1，守护任务放 core0 */
 
 #define XIAOZHI_SD_SELFTEST_BYTES (512 * 1024)
@@ -52,6 +66,8 @@ static volatile bool s_mounted = false;
 static volatile bool s_inited = false;
 static volatile bool s_auto_recover = true;
 static int s_fail_count = 0;
+/* 当前尝试的时钟档位：0 = 最高档 XIAOZHI_SD_FREQ_KHZ，逐档减半（见 xiaozhi_sdcard_freq_khz） */
+static int s_freq_step = 0;
 
 /* -------------------------------------------------------------------------- */
 /* 内部工具                                                                    */
@@ -75,6 +91,34 @@ static bool xiaozhi_sdcard_stat(uint64_t *total, uint64_t *free_bytes)
         *free_bytes = f;
     }
     return true;
+}
+
+/* 容量缓存：只在挂载流程与 5 s 守护任务里刷新。
+ * 这样 /api/status、首页等高频调用方直接读缓存，不会在 httpd 任务里做阻塞的
+ * FATFS I/O —— 否则卡异常（写失败/接触不良）时 esp_vfs_fat_info() 会卡住，
+ * 把整个网页服务（含 /api/mode 切模式）一起拖死。 */
+static volatile uint64_t s_cached_total;
+static volatile uint64_t s_cached_free;
+static volatile bool s_cached_ok;
+
+static void xiaozhi_sdcard_cache_update(void)
+{
+    uint64_t total = 0;
+    uint64_t free_bytes = 0;
+    if (xiaozhi_sdcard_stat(&total, &free_bytes)) {
+        s_cached_total = total;
+        s_cached_free = free_bytes;
+        s_cached_ok = true;
+    } else {
+        s_cached_ok = false;
+    }
+}
+
+static void xiaozhi_sdcard_cache_invalidate(void)
+{
+    s_cached_ok = false;
+    s_cached_total = 0;
+    s_cached_free = 0;
 }
 
 /* 建目录（单层，父目录必须已存在）；已存在且是目录视为成功 */
@@ -144,6 +188,27 @@ static bool xiaozhi_sdcard_find_oldest(const char *dir, char *out, size_t out_le
     return found;
 }
 
+/* 第 step 档时钟：0 = 最高档，逐档减半，但不低于 XIAOZHI_SD_FREQ_MIN_KHZ */
+static int xiaozhi_sdcard_freq_khz(int step)
+{
+#if XIAOZHI_SD_FREQ_FALLBACK
+    int freq = XIAOZHI_SD_FREQ_KHZ;
+    for (int i = 0; (i < step) && (i < XIAOZHI_SD_FREQ_STEPS); i++) {
+        freq /= 2;
+    }
+    return (freq < XIAOZHI_SD_FREQ_MIN_KHZ) ? XIAOZHI_SD_FREQ_MIN_KHZ : freq;
+#else
+    (void)step;
+    return XIAOZHI_SD_FREQ_KHZ;
+#endif
+}
+
+/* 还有更低一档可退吗（关闭降频时永远返回 false） */
+static bool xiaozhi_sdcard_freq_can_step_down(void)
+{
+    return xiaozhi_sdcard_freq_khz(s_freq_step + 1) < xiaozhi_sdcard_freq_khz(s_freq_step);
+}
+
 /* 挂载/卸载串行化（业务任务与守护任务可能同时调用） */
 static inline void xiaozhi_sdcard_lock(void)
 {
@@ -179,7 +244,8 @@ esp_err_t xiaozhi_sdcard_mount(void)
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.flags = SDMMC_HOST_FLAG_1BIT | SDMMC_HOST_FLAG_DEINIT_ARG;
     host.slot = SDMMC_HOST_SLOT_1;
-    host.max_freq_khz = XIAOZHI_SD_FREQ_KHZ;
+    const int freq_khz = xiaozhi_sdcard_freq_khz(s_freq_step);
+    host.max_freq_khz = freq_khz;
 
     /* 引脚必须显式指定：S3 的 slot 默认值用的是 CMD=15/D0=2，与本板不符 */
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
@@ -200,11 +266,19 @@ esp_err_t xiaozhi_sdcard_mount(void)
     sdmmc_card_t *card = NULL;
     esp_err_t err = esp_vfs_fat_sdmmc_mount(XIAOZHI_SD_MOUNT_POINT, &host, &slot, &mount_config, &card);
     if (err != ESP_OK || card == NULL) {
-        /* 失败时 IDF 内部已释放 host/card，这里只做日志节流：每 12 次（约 1 分钟）提示一次 */
+        /* 失败时 IDF 内部已释放 host/card；失败清理还会把 CLK/CMD/D0 复位成 GPIO 默认态，
+         * 现场看到的 "I gpio: GPIO[14]| ... Pullup: 1" 就是这一步打出来的，属预期。 */
         s_fail_count++;
-        if (s_fail_count == 1 || (s_fail_count % 12) == 0) {
-            ESP_LOGW(TAG, "mount failed (err=%s), retry every %d ms; check card / FAT32 format",
-                     esp_err_to_name(err), XIAOZHI_SD_RETRY_MS);
+        if (xiaozhi_sdcard_freq_can_step_down()) {
+            /* 降一档再试：本轮失败说明该时钟档读卡不稳，下一轮（守护任务 5s 后或下次显式 mount）降频 */
+            s_freq_step++;
+            ESP_LOGW(TAG, "mount failed at %d kHz (err=%s), step down to %d kHz on next try "
+                          "(FRESULT 1 = disk I/O error, usually contact / signal integrity)",
+                     freq_khz, esp_err_to_name(err), xiaozhi_sdcard_freq_khz(s_freq_step));
+        } else if (s_fail_count == 1 || (s_fail_count % 12) == 0) {
+            /* 已在最低档仍失败：日志节流，每 12 次（约 1 分钟）提示一次 */
+            ESP_LOGW(TAG, "mount failed at lowest %d kHz (err=%s), retry every %d ms; check card / FAT32 / contact",
+                     freq_khz, esp_err_to_name(err), XIAOZHI_SD_RETRY_MS);
         }
         xiaozhi_sdcard_unlock();
         return (err == ESP_OK) ? ESP_FAIL : err;
@@ -220,8 +294,14 @@ esp_err_t xiaozhi_sdcard_mount(void)
     uint64_t total = 0;
     uint64_t free_bytes = 0;
     if (xiaozhi_sdcard_stat(&total, &free_bytes)) {
-        ESP_LOGI(TAG, "SD mounted at %s: total=%llu MB free=%llu MB", XIAOZHI_SD_MOUNT_POINT,
-                 (unsigned long long)(total / (1024 * 1024)), (unsigned long long)(free_bytes / (1024 * 1024)));
+        ESP_LOGI(TAG, "SD mounted at %s: total=%llu MB free=%llu MB, clock=%d kHz%s", XIAOZHI_SD_MOUNT_POINT,
+                 (unsigned long long)(total / (1024 * 1024)), (unsigned long long)(free_bytes / (1024 * 1024)),
+                 freq_khz, (s_freq_step > 0) ? " (fallback clock)" : "");
+        s_cached_total = total;
+        s_cached_free = free_bytes;
+        s_cached_ok = true;
+    } else {
+        xiaozhi_sdcard_cache_invalidate();
     }
 
     xiaozhi_sdcard_prepare_dirs();
@@ -236,9 +316,12 @@ esp_err_t xiaozhi_sdcard_unmount(void)
     }
 
     xiaozhi_sdcard_lock();
+    /* 卸载/拔卡后时钟档位回到最高档：重新插卡时再按 最高→降频 的顺序探一次 */
+    s_freq_step = 0;
     if (!s_mounted || s_card == NULL) {
         s_mounted = false;
         s_card = NULL;
+        xiaozhi_sdcard_cache_invalidate();
         xiaozhi_sdcard_unlock();
         return ESP_OK;
     }
@@ -281,6 +364,22 @@ uint64_t xiaozhi_sdcard_free_bytes(void)
         return 0;
     }
     return free_bytes;
+}
+
+/* 非阻塞版本：只读缓存，供 HTTP 等不能做卡 I/O 的上下文使用 */
+bool xiaozhi_sdcard_cache_ready(void)
+{
+    return s_cached_ok;
+}
+
+uint64_t xiaozhi_sdcard_free_bytes_cached(void)
+{
+    return s_cached_ok ? s_cached_free : 0;
+}
+
+uint64_t xiaozhi_sdcard_total_bytes_cached(void)
+{
+    return s_cached_ok ? s_cached_total : 0;
 }
 
 const char *xiaozhi_sdcard_root(void)
@@ -355,7 +454,11 @@ esp_err_t xiaozhi_sdcard_selftest(void)
         return ESP_ERR_INVALID_STATE;
     }
 
-    char *buf = (char *)malloc(XIAOZHI_SD_SELFTEST_BYTES);
+    /* 写速自检缓冲放 PSRAM（512KB 级别，不能占内部 RAM） */
+    char *buf = (char *)heap_caps_malloc(XIAOZHI_SD_SELFTEST_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = (char *)malloc(XIAOZHI_SD_SELFTEST_BYTES);
+    }
     if (buf == NULL) {
         ESP_LOGW(TAG, "selftest: no memory for %d bytes", XIAOZHI_SD_SELFTEST_BYTES);
         return ESP_ERR_NO_MEM;
@@ -426,18 +529,29 @@ static void xiaozhi_sdcard_task(void *arg)
 
         if (!s_mounted) {
             /* 未挂载（上电无卡 / 卡被拔走 / 挂载失败）→ 周期重试 */
+            int step_before = s_freq_step;
             if (xiaozhi_sdcard_mount() == ESP_OK) {
                 ESP_LOGI(TAG, "remount ok");
+            } else if (s_freq_step != step_before) {
+                /* 刚降了一档时钟：不必再等满 5 s，立刻用新档位再试一次（卡在 20MHz
+                 * 读不稳时可在 1 s 内挂上，而不是等 10 s 才退到最低档） */
+                vTaskDelay(pdMS_TO_TICKS(300));
             }
             continue;
         }
 
-        /* 已挂载：用一次 fstatfs 判断卡是否还在（无 CD 脚，只能这样探） */
+        /* 已挂载：用一次 fstatfs 判断卡是否还在（无 CD 脚，只能这样探），
+         * 顺便刷新容量缓存（此处的阻塞只发生在守护任务，不影响 httpd） */
         uint64_t total = 0;
         uint64_t free_bytes = 0;
         if (!xiaozhi_sdcard_stat(&total, &free_bytes)) {
             ESP_LOGW(TAG, "card lost, unmount and wait for reinsert");
+            xiaozhi_sdcard_cache_invalidate();
             xiaozhi_sdcard_unmount();
+        } else {
+            s_cached_total = total;
+            s_cached_free = free_bytes;
+            s_cached_ok = true;
         }
     }
 }
@@ -472,9 +586,10 @@ esp_err_t xiaozhi_sdcard_init(void)
     }
 #endif
 
-    BaseType_t ok = xTaskCreatePinnedToCore(xiaozhi_sdcard_task, "sd_monitor", XIAOZHI_SD_TASK_STACK, NULL,
-                                            XIAOZHI_SD_TASK_PRIO, NULL, XIAOZHI_SD_TASK_CORE);
-    if (ok != pdPASS) {
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM）。
+     * 本任务仅做 SDMMC/FATFS 查询与挂载，不碰 flash 写，PSRAM 栈安全。 */
+    if (xiaozhi_task_create(xiaozhi_sdcard_task, "sd_monitor", XIAOZHI_STACK_4K, NULL, XIAOZHI_PRIO_LOWEST, NULL,
+                            XIAOZHI_SD_TASK_CORE) != pdPASS) {
         ESP_LOGE(TAG, "create monitor task failed");
     }
 #else
@@ -507,6 +622,18 @@ uint64_t xiaozhi_sdcard_total_bytes(void)
     return 0;
 }
 uint64_t xiaozhi_sdcard_free_bytes(void)
+{
+    return 0;
+}
+bool xiaozhi_sdcard_cache_ready(void)
+{
+    return false;
+}
+uint64_t xiaozhi_sdcard_free_bytes_cached(void)
+{
+    return 0;
+}
+uint64_t xiaozhi_sdcard_total_bytes_cached(void)
 {
     return 0;
 }

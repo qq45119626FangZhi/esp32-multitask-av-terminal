@@ -1,5 +1,7 @@
 #include "xiaozhi_time.h"
 
+#include "xiaozhi_common.h"
+
 #if XIAOZHI_TIME_ENABLE
 
 #include <stdio.h>
@@ -10,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
 
@@ -100,9 +103,9 @@ esp_err_t xiaozhi_time_start(void)
     }
     time_apply_tz();
 
-    BaseType_t ok = xTaskCreatePinnedToCore(time_task, "time", XIAOZHI_TIME_TASK_STACK, NULL,
-                                            XIAOZHI_TIME_TASK_PRIO, &s_task, XIAOZHI_TIME_TASK_CORE);
-    if (ok != pdPASS) {
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
+    if (xiaozhi_task_create(time_task, "time", XIAOZHI_STACK_4K, NULL, XIAOZHI_PRIO_LOW, &s_task,
+                            XIAOZHI_TIME_TASK_CORE) != pdPASS) {
         s_task = NULL;
         ESP_LOGE(TAG, "create time task failed");
         return ESP_ERR_NO_MEM;

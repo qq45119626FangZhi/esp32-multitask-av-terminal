@@ -1,5 +1,7 @@
 #include "xiaozhi_http.h"
 
+#include "xiaozhi_common.h"
+
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -337,7 +339,7 @@ static esp_err_t index_handler(httpd_req_t *req)
                                   " · 帧率 <b>%.1f</b> · SD 剩余 <b>%llu MB</b></div>",
                              xiaozhi_appmode_name(xiaozhi_appmode_get()), xiaozhi_recorder_state_name(st.state),
                              (unsigned)st.files, st.fps,
-                             (unsigned long long)(xiaozhi_sdcard_free_bytes() / (1024ULL * 1024ULL)));
+                             (unsigned long long)(xiaozhi_sdcard_free_bytes_cached() / (1024ULL * 1024ULL)));
     if (err != ESP_OK) {
         return err;
     }
@@ -377,8 +379,8 @@ static esp_err_t index_handler(httpd_req_t *req)
         return err;
     }
 
-    if (!xiaozhi_sdcard_ready()) {
-        err = http_chunk_printf(req, "<h4>SD 卡</h4><div class=\"card hint\">SD 未挂载（无卡或正在重挂载），"
+    if (!xiaozhi_sdcard_cache_ready()) {
+        err = http_chunk_printf(req, "<h4>SD 卡</h4><div class=\"card hint\">SD 未挂载或正忙（无卡/重挂载/读写异常），"
                                      "文件列表暂不可用。</div>");
     } else {
         err = httpd_resp_send_chunk(req, "<h4>SD 卡目录</h4><div class=\"card\">", strlen("<h4>SD 卡目录</h4><div class=\"card\">"));
@@ -418,6 +420,12 @@ static esp_err_t list_handler(httpd_req_t *req)
             httpd_resp_set_type(req, "text/plain; charset=utf-8");
             return httpd_resp_sendstr(req, "非法路径\n");
         }
+    }
+
+    if (!xiaozhi_sdcard_cache_ready()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/html; charset=utf-8");
+        return httpd_resp_sendstr(req, "<h3>SD 卡正忙或未就绪</h3><p>请稍后重试或检查卡。</p>");
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -524,6 +532,13 @@ static esp_err_t api_list_handler(httpd_req_t *req)
         }
     }
 
+    /* 卡正忙/异常时直接返回，避免在 httpd 任务里阻塞 FATFS 拖死整个网页服务 */
+    if (!xiaozhi_sdcard_cache_ready()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"error\":\"sd busy\"}");
+    }
+
     char full[220];
     http_full_path(full, sizeof(full), rel);
     DIR *d = opendir(full);
@@ -616,7 +631,11 @@ static esp_err_t download_handler(httpd_req_t *req)
         return httpd_resp_sendstr(req, "打开文件失败\n");
     }
 
-    uint8_t *buf = (uint8_t *)malloc(XIAOZHI_HTTP_TX_CHUNK);
+    /* 下载分块缓冲放 PSRAM：内部 RAM 要留给 DMA，这里每次下载都会申请一块 */
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_TX_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = (uint8_t *)malloc(XIAOZHI_HTTP_TX_CHUNK);
+    }
     if (buf == NULL) {
         fclose(fp);
         httpd_resp_set_status(req, "500 Internal Server Error");
@@ -670,7 +689,7 @@ static esp_err_t status_handler(httpd_req_t *req)
              xiaozhi_appmode_name(xiaozhi_appmode_get()), xiaozhi_recorder_state_name(st.state), st.file,
              (unsigned)st.frames, st.fps, (unsigned)st.dropped, (unsigned)st.files, st.reason,
              xiaozhi_sdcard_ready() ? "true" : "false",
-             (unsigned long long)(xiaozhi_sdcard_free_bytes() / (1024ULL * 1024ULL)),
+             (unsigned long long)(xiaozhi_sdcard_free_bytes_cached() / (1024ULL * 1024ULL)),
              s_stream_active ? "true" : "false");
 
     httpd_resp_set_type(req, "application/json");
@@ -825,7 +844,8 @@ static void http_serve_stream(httpd_req_t *req)
             seq = s_frame_seq;
             len = s_frame_len;
             if (len > 0 && len <= XIAOZHI_HTTP_FRAME_MAX) {
-                memcpy(s_frame_tx, s_frame_buf, len);
+                /* 前 128 字节留给 multipart 头，避免合并时再拷一次 JPEG */
+                memcpy(s_frame_tx + 128, s_frame_buf, len);
             } else {
                 len = 0;
             }
@@ -839,14 +859,20 @@ static void http_serve_stream(httpd_req_t *req)
         int n = snprintf(hdr, sizeof(hdr),
                          "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\nX-Seq: %u\r\n\r\n",
                          (unsigned)len, (unsigned)seq);
-        if (n < 0) {
+        /* snprintf 返回“想要写入的长度”，n >= sizeof(hdr) 表示已被截断，头部不可信。
+         * 同时确认 n + len + 2 不超过 s_frame_tx 的分配量（FRAME_MAX + 512）。 */
+        if (n < 0 || n >= (int)sizeof(hdr) ||
+            ((size_t)n + len + 2) > (XIAOZHI_HTTP_FRAME_MAX + 512)) {
+            ESP_LOGW(TAG, "stream: header overflow (n=%d len=%u)", n, (unsigned)len);
             break;
         }
-        if (n >= (int)sizeof(hdr)) {
-            n = (int)sizeof(hdr) - 1;
-        }
-        if (httpd_resp_send_chunk(req, hdr, n) != ESP_OK || httpd_resp_send_chunk(req, (const char *)s_frame_tx, len) != ESP_OK ||
-            httpd_resp_send_chunk(req, "\r\n", 2) != ESP_OK) {
+        /* 头 + JPEG + CRLF 合并成一次 send_chunk。原来分 3 次发（头部几十字节、JPEG、
+         * 2 字节 CRLF）在部分客户端会因延迟 ACK/Nagle 被拖到 ~1 帧/秒。 */
+        memmove(s_frame_tx + n, s_frame_tx + 128, len);
+        memcpy(s_frame_tx, hdr, (size_t)n);
+        s_frame_tx[n + len] = '\r';
+        s_frame_tx[n + len + 1] = '\n';
+        if (httpd_resp_send_chunk(req, (const char *)s_frame_tx, (size_t)n + len + 2) != ESP_OK) {
             ESP_LOGI(TAG, "stream: client gone");
             break;
         }
@@ -881,6 +907,11 @@ static esp_err_t stream_handler(httpd_req_t *req)
 {
     if (!xiaozhi_camera_ready() || !xiaozhi_camview_is_open()) {
         return http_stream_reject(req, "摄像头未启动：请先切到监控模式\n");
+    }
+    /* 显式单客户端判定：不要只看队列深度。上一路客户端异常断开时，处理任务最多要等
+     * 一次 send 超时或 5 s 空闲才会清 s_stream_active，期间直接拒绝并明确告知。 */
+    if (s_stream_active) {
+        return http_stream_reject(req, "已有预览客户端在连接\n");
     }
 
     httpd_req_t *arq = NULL;
@@ -929,7 +960,8 @@ esp_err_t xiaozhi_http_init(void)
     }
 
     s_frame_buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_frame_tx = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* 发送缓冲多留 512 字节：要把 multipart 头 + JPEG + CRLF 合并成一次 send */
+    s_frame_tx = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_FRAME_MAX + 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_frame_lock = xSemaphoreCreateMutex();
     s_frame_sem = xSemaphoreCreateBinary();
     s_stream_q = xQueueCreate(1, sizeof(httpd_req_t *));
@@ -939,35 +971,22 @@ esp_err_t xiaozhi_http_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    /* 内部 RAM 在此刻已很紧（SR/音频初始化之后），http_stream 的 5KB 栈优先放
-     * PSRAM（CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y 已开，与 main.c 的
-     * xiaozhi_ws_send_audio_task 用法一致），把内部 RAM 让给 httpd 任务。 */
-#if XIAOZHI_HTTP_STREAM_STACK_PSRAM
-    if (xTaskCreatePinnedToCoreWithCaps(http_stream_task, "http_stream", XIAOZHI_HTTP_STREAM_STACK, NULL,
-                                        XIAOZHI_HTTP_STREAM_PRIO, &s_stream_task, XIAOZHI_HTTP_STREAM_CORE,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        ESP_LOGW(TAG, "stream task: psram stack failed, fallback to internal");
-        if (xTaskCreatePinnedToCore(http_stream_task, "http_stream", XIAOZHI_HTTP_STREAM_STACK, NULL,
-                                    XIAOZHI_HTTP_STREAM_PRIO, &s_stream_task, XIAOZHI_HTTP_STREAM_CORE) != pdPASS) {
-            ESP_LOGE(TAG, "create stream task failed, web disabled");
-            return ESP_ERR_NO_MEM;
-        }
-    } else {
-        ESP_LOGI(TAG, "stream task stack in PSRAM (%d B)", XIAOZHI_HTTP_STREAM_STACK);
-    }
-#else
-    if (xTaskCreatePinnedToCore(http_stream_task, "http_stream", XIAOZHI_HTTP_STREAM_STACK, NULL,
-                                XIAOZHI_HTTP_STREAM_PRIO, &s_stream_task, XIAOZHI_HTTP_STREAM_CORE) != pdPASS) {
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM），
+     * 把内部 RAM 让给 httpd 任务与 mbedtls AES-DMA。 */
+    if (xiaozhi_task_create(http_stream_task, "http_stream", XIAOZHI_STACK_5K, NULL, XIAOZHI_PRIO_NORMAL,
+                            &s_stream_task, XIAOZHI_HTTP_STREAM_CORE) != pdPASS) {
         ESP_LOGE(TAG, "create stream task failed, web disabled");
         return ESP_ERR_NO_MEM;
     }
-#endif
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = XIAOZHI_HTTP_PORT;
     config.max_uri_handlers = 10;
     config.max_open_sockets = XIAOZHI_HTTP_MAX_SOCKETS;
     config.lru_purge_enable = true;
+    /* 对端异常断开时尽快让 send 失败，避免推流任务卡在发不出去的 socket 上占住名额 */
+    config.send_wait_timeout = 3;
+    config.recv_wait_timeout = 3;
 
     /* httpd 任务栈必须留在内部 RAM。实测（2026-11-06）此刻内部最大连续块仅 ~7KB，
      * 直接要 8192 会 ESP_ERR_HTTPD_TASK；且 httpd_start 失败会残留监听 socket，

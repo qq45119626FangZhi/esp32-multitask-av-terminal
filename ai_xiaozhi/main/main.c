@@ -126,7 +126,9 @@ void app_main(void)
     // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
     xiaozhi_http_init();
 
-    xTaskCreatePinnedToCoreWithCaps(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", 16 * 1024, NULL, 5, NULL, 1, MALLOC_CAP_SPIRAM);
+    /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
+    xiaozhi_task_create(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", XIAOZHI_STACK_16K, NULL,
+                        XIAOZHI_PRIO_AUDIO, NULL, 1);
 
 }
 
@@ -165,12 +167,12 @@ void adc_button_cb(void *arg, void *usr_data)
 
 void create_all_ring_buffer(void)
 {
-    // sr2encoder的环形缓冲区
-    xiaozhi_handle.ring_buffer_sr2encoder_handle = xRingbufferCreateWithCaps(16 * 1024, RINGBUF_TYPE_BYTEBUF, MALLOC_CAP_SPIRAM);
+    // sr2encoder的环形缓冲区（本体一律放 PSRAM，规格见 xiaozhi_common.h）
+    xiaozhi_handle.ring_buffer_sr2encoder_handle = xiaozhi_ringbuf_create(XIAOZHI_RINGBUF_16K, RINGBUF_TYPE_BYTEBUF);
     // encoder2ws的环形缓冲区
-    xiaozhi_handle.ring_buffer_encoder2ws_handle = xRingbufferCreateWithCaps(16 * 1024, RINGBUF_TYPE_NOSPLIT, MALLOC_CAP_SPIRAM);
+    xiaozhi_handle.ring_buffer_encoder2ws_handle = xiaozhi_ringbuf_create(XIAOZHI_RINGBUF_16K, RINGBUF_TYPE_NOSPLIT);
     // ws2decoder的环形缓冲区
-    xiaozhi_handle.ring_buffer_ws2decoder_handle = xRingbufferCreateWithCaps(16 * 1024, RINGBUF_TYPE_NOSPLIT, MALLOC_CAP_SPIRAM);
+    xiaozhi_handle.ring_buffer_ws2decoder_handle = xiaozhi_ringbuf_create(XIAOZHI_RINGBUF_16K, RINGBUF_TYPE_NOSPLIT);
 }
 
 /* 封装一个测试任务，用于短接两个环形缓冲区 */
