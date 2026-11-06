@@ -35,6 +35,16 @@
  *       xiaozhi_camera_init()，退出监控模式立即 deinit 归还 PSRAM。 */
 #define XIAOZHI_CAM_BOOT_INIT        0
 
+/* 摄像头保持初始化（默认 1，2026-11-06 修复"二次切换监控模式失败"）：
+ * 本板 OV2640 的 PWDN/RESET 均为 -1（硬件固定，无 GPIO 控制），
+ * esp_camera_deinit() 会停掉 XCLK，之后 esp_camera_init() 重新探测 SCCB 会一直
+ *   I2C hardware timeout / probe device timeout -> Detected camera not supported
+ * （实机日志，只有整机复位才能恢复，所以表现为"复位后第一次能切、第二次失败"）。
+ * 因此退出监控模式 / 门铃事件录像结束后**不再 deinit 摄像头**，只关闭预览视图；
+ * 摄像头仅在首次进入监控模式时初始化一次，之后反复切换都复用（省掉 SCCB 重探测）。
+ * 置 0 恢复旧行为（每次退出都 deinit，本板会无法再次进入监控模式）。 */
+#define XIAOZHI_CAM_KEEP_INIT        1
+
 /* XCLK 频率（OV2640 支持 6~27MHz，20MHz 为常用值） */
 #define XIAOZHI_CAM_XCLK_HZ          (20 * 1000 * 1000)
 

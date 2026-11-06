@@ -332,7 +332,9 @@ static void camview_mode_monitor_enter(xiaozhi_mode_t mode, xiaozhi_mode_src_t s
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "open fullscreen view failed: %s, camera will be released", esp_err_to_name(err));
         (void)xiaozhi_camview_close();
+#if !XIAOZHI_CAM_KEEP_INIT
         (void)xiaozhi_camera_deinit();
+#endif
     }
 }
 
@@ -340,11 +342,17 @@ static void camview_mode_monitor_exit(xiaozhi_mode_t mode, void *ctx)
 {
     (void)mode;
     (void)ctx;
-    ESP_LOGI(TAG, "monitor exit: stop camera + close view");
+    ESP_LOGI(TAG, "monitor exit: close view");
     (void)xiaozhi_camview_close();
+#if !XIAOZHI_CAM_KEEP_INIT
     if (xiaozhi_camera_ready()) {
         (void)xiaozhi_camera_deinit();
     }
+#else
+    /* 本板 OV2640 无 PWDN/RESET 控制，deinit 后二次 init 会 SCCB 超时，
+     * 因此保持摄像头初始化，只关闭预览视图（详见 xiaozhi_camera.h 的宏说明）。 */
+    ESP_LOGI(TAG, "monitor exit: keep camera initialized (XIAOZHI_CAM_KEEP_INIT=1)");
+#endif
 }
 
 #endif /* XIAOZHI_CAMVIEW_MODE_BIND */

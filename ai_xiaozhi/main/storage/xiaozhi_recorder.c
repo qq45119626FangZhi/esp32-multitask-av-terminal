@@ -750,10 +750,16 @@ static void rec_release_resources(void)
     }
     if (s_cam_owned) {
         s_cam_owned = false;
-        /* 只有文件已收尾才 deinit，避免与 worker 里的 grab 打架 */
+        /* 只有文件已收尾才 deinit，避免与 worker 里的 grab 打架。
+         * XIAOZHI_CAM_KEEP_INIT=1 时保持摄像头初始化（本板无 PWDN/RESET，
+         * deinit 后再 init 会 SCCB 超时，见 xiaozhi_camera.h 说明）。 */
         if (!s_file_open && xiaozhi_camera_ready() && !xiaozhi_camview_is_open()) {
+#if !XIAOZHI_CAM_KEEP_INIT
             (void)xiaozhi_camera_deinit();
             ESP_LOGI(TAG, "own camera released");
+#else
+            ESP_LOGI(TAG, "own camera kept initialized (XIAOZHI_CAM_KEEP_INIT=1)");
+#endif
         }
     }
     s_event = false;

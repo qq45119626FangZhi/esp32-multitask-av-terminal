@@ -13,6 +13,7 @@
  *     GET /download?path=..  下载文件（录像 .avi / 抓拍 .jpg / 事件日志 .csv）
  *     GET /stream            MJPEG 实时预览（multipart/x-mixed-replace，≥10fps）
  *     GET /api/status        状态 JSON（给网页/上位机轮询用）
+ *     GET /api/mode?set=..   远程切模式（voice/doorbell/monitor/next，302 回首页）
  *
  * 设计要点
  *   1. 视频帧**不再单独 grab 摄像头**：由 xiaozhi_camview 预览任务把同一帧 JPEG
@@ -37,8 +38,12 @@
 /* 一次 MJPEG 传输的单帧上限（PSRAM 双缓冲，2 × 该值） */
 #define XIAOZHI_HTTP_FRAME_MAX       (64 * 1024)
 
-/* httpd 任务栈（内部 RAM；要跑 HTML 拼接 + FATFS 读，别太小） */
+/* httpd 任务栈（内部 RAM；要跑 HTML 拼接 + FATFS 读，别太小）。
+ * 实机（2026-11-06）在 SR/音频初始化之后，内部 RAM 最大连续块仅 ~7KB，
+ * 因此这里只作为“期望上限”，实际栈由 xiaozhi_http_init() 按剩余最大块裁剪，
+ * 下限 XIAOZHI_HTTP_STACK_MIN（IDF 默认 4096）。 */
 #define XIAOZHI_HTTP_STACK           8192
+#define XIAOZHI_HTTP_STACK_MIN       4096
 
 /* 同时允许的 TCP 连接数（1 个预览 + 列表/下载） */
 #define XIAOZHI_HTTP_MAX_SOCKETS     4
@@ -46,10 +51,13 @@
 /* 下载分块大小 */
 #define XIAOZHI_HTTP_TX_CHUNK        4096
 
-/* MJPEG 发送任务：core0 / 优先级 3（与预览同级，低于语音 5） */
+/* MJPEG 发送任务：core0 / 优先级 3（与预览同级，低于语音 5）
+ * 栈优先放 PSRAM（CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y，与 main.c 的
+ * xiaozhi_ws_send_audio_task 用法一致），把内部 RAM 留给 httpd 任务。 */
 #define XIAOZHI_HTTP_STREAM_STACK    5120
 #define XIAOZHI_HTTP_STREAM_PRIO     3
 #define XIAOZHI_HTTP_STREAM_CORE     0
+#define XIAOZHI_HTTP_STREAM_STACK_PSRAM 1
 
 /* 初始化（WiFi 拿到 IP 之后调用一次；重复调用幂等）。
  * 失败不影响语音/录像等其它功能。 */

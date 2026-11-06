@@ -348,6 +348,23 @@ static esp_err_t index_handler(httpd_req_t *req)
         }
     }
 
+    /* 模式切换（远程）：点了之后 302 回首页，JS 轮询发现 mode 变化自动刷新 */
+    const char *cur = xiaozhi_appmode_name(xiaozhi_appmode_get());
+    err = http_chunk_printf(req,
+                            "<h4>模式切换</h4><div class=\"card\"><b>%s</b>（当前）&nbsp;|&nbsp;"
+                            "<a href=\"/api/mode?set=voice\">语音</a>&nbsp;"
+                            "<a href=\"/api/mode?set=doorbell\">门铃</a>&nbsp;"
+                            "<a href=\"/api/mode?set=monitor\">监控</a>&nbsp;"
+                            "<a href=\"/api/mode?set=next\">下一个</a></div>"
+                            "<script>var cur=\"%s\";setInterval(function(){"
+                            "fetch('/api/status').then(function(r){return r.json()})"
+                            ".then(function(j){if(j.mode!==cur){location.reload()}})"
+                            ".catch(function(e){})},2000);</script>",
+                            cur, cur);
+    if (err != ESP_OK) {
+        return err;
+    }
+
     /* 实时预览：只有监控模式（摄像头已启动）才有源 */
     if (xiaozhi_camview_is_open()) {
         err = http_chunk_printf(req, "<img class=\"live\" src=\"/stream\" alt=\"实时预览\">"
@@ -539,6 +556,68 @@ static esp_err_t status_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
+/* ---------------- 模式切换 API（网页远程切模式，M6 验收用） ---------------- */
+
+static int http_mode_from_name(const char *name)
+{
+    if (strcmp(name, "voice") == 0) {
+        return (int)XIAOZHI_MODE_VOICE;
+    }
+    if (strcmp(name, "doorbell") == 0) {
+        return (int)XIAOZHI_MODE_DOORBELL;
+    }
+    if (strcmp(name, "monitor") == 0) {
+        return (int)XIAOZHI_MODE_MONITOR;
+    }
+    return -1;
+}
+
+/* GET /api/mode?set=voice|doorbell|monitor|next
+ * 走 xiaozhi_appmode 的 REMOTE 来源，与按键/语音同一仲裁队列，互不影响。
+ * 切换是异步的：请求入队即返回 302 回首页，页面由 JS 轮询 /api/status
+ * 发现 mode 变化后自动刷新，监控模式下自动挂出 <img src="/stream">。 */
+static esp_err_t mode_handler(httpd_req_t *req)
+{
+    char query[64];
+    char raw[32];
+    char set[32] = "";
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "set", raw, sizeof(raw)) == ESP_OK) {
+        if (!http_url_decode(raw, set, sizeof(set)) || set[0] == '\0') {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            return httpd_resp_sendstr(req, "非法参数\n");
+        }
+    }
+
+    esp_err_t err;
+    if (strcmp(set, "next") == 0) {
+        err = xiaozhi_appmode_request_next(XIAOZHI_MODE_SRC_REMOTE);
+    } else {
+        int mode = http_mode_from_name(set);
+        if (mode < 0) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            return httpd_resp_sendstr(req, "set 仅支持 voice/doorbell/monitor/next\n");
+        }
+        err = xiaozhi_appmode_request((xiaozhi_mode_t)mode, XIAOZHI_MODE_SRC_REMOTE);
+    }
+
+    if (err != ESP_OK) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        return httpd_resp_sendstr(req, "模式切换请求入队失败\n");
+    }
+
+    ESP_LOGI(TAG, "mode switch requested via web: %s", set);
+    /* 302 回首页：浏览器点完按钮直接回到带预览的页面 */
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/");
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "redirect\n");
+}
+
 /* ---------------- MJPEG 实时预览 ---------------- */
 
 /* 预览任务每帧回调（同步执行）：只做一次 memcpy，绝不能阻塞 */
@@ -699,6 +778,15 @@ static esp_err_t stream_handler(httpd_req_t *req)
 
 /* ---------------- 初始化 ---------------- */
 
+/* 内存余量诊断：内部 RAM 在 SR/音频初始化后很紧，httpd 栈分配失败时靠这行定位 */
+static void http_log_heap(const char *when)
+{
+    ESP_LOGI(TAG, "heap@%s: internal free=%u KB (largest=%u KB), psram free=%u KB", when,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+}
+
 static void http_log_url(void)
 {
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
@@ -729,31 +817,61 @@ esp_err_t xiaozhi_http_init(void)
         return ESP_ERR_NO_MEM;
     }
 
+    /* 内部 RAM 在此刻已很紧（SR/音频初始化之后），http_stream 的 5KB 栈优先放
+     * PSRAM（CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y 已开，与 main.c 的
+     * xiaozhi_ws_send_audio_task 用法一致），把内部 RAM 让给 httpd 任务。 */
+#if XIAOZHI_HTTP_STREAM_STACK_PSRAM
+    if (xTaskCreatePinnedToCoreWithCaps(http_stream_task, "http_stream", XIAOZHI_HTTP_STREAM_STACK, NULL,
+                                        XIAOZHI_HTTP_STREAM_PRIO, &s_stream_task, XIAOZHI_HTTP_STREAM_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGW(TAG, "stream task: psram stack failed, fallback to internal");
+        if (xTaskCreatePinnedToCore(http_stream_task, "http_stream", XIAOZHI_HTTP_STREAM_STACK, NULL,
+                                    XIAOZHI_HTTP_STREAM_PRIO, &s_stream_task, XIAOZHI_HTTP_STREAM_CORE) != pdPASS) {
+            ESP_LOGE(TAG, "create stream task failed, web disabled");
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        ESP_LOGI(TAG, "stream task stack in PSRAM (%d B)", XIAOZHI_HTTP_STREAM_STACK);
+    }
+#else
     if (xTaskCreatePinnedToCore(http_stream_task, "http_stream", XIAOZHI_HTTP_STREAM_STACK, NULL,
                                 XIAOZHI_HTTP_STREAM_PRIO, &s_stream_task, XIAOZHI_HTTP_STREAM_CORE) != pdPASS) {
         ESP_LOGE(TAG, "create stream task failed, web disabled");
         return ESP_ERR_NO_MEM;
     }
+#endif
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = XIAOZHI_HTTP_PORT;
     config.max_uri_handlers = 8;
     config.max_open_sockets = XIAOZHI_HTTP_MAX_SOCKETS;
-    config.stack_size = XIAOZHI_HTTP_STACK;
     config.lru_purge_enable = true;
 
+    /* httpd 任务栈必须留在内部 RAM。实测（2026-11-06）此刻内部最大连续块仅 ~7KB，
+     * 直接要 8192 会 ESP_ERR_HTTPD_TASK；且 httpd_start 失败会残留监听 socket，
+     * 同进程再重试会 EADDRINUSE(112)。因此只做单次创建：按“当前最大连续块-1KB”取栈，
+     * 下限 4096（IDF 默认值，足够 chunked HTML + FATFS 4KB 分块读取）。 */
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t stack = XIAOZHI_HTTP_STACK;
+    if (largest < stack) {
+        stack = (largest > XIAOZHI_HTTP_STACK_MIN + 1024) ? (largest - 1024) : XIAOZHI_HTTP_STACK_MIN;
+    }
+    config.stack_size = stack;
+    http_log_heap("httpd_start");
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "httpd_start failed (stack=%u): %s, web disabled", (unsigned)stack, esp_err_to_name(err));
         s_server = NULL;
         return err;
     }
+    ESP_LOGI(TAG, "httpd started with stack=%u B", (unsigned)stack);
 
     static const httpd_uri_t uri_index = {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_index2 = {.uri = "/index.html", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_list = {.uri = "/list", .method = HTTP_GET, .handler = list_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_dl = {.uri = "/download", .method = HTTP_GET, .handler = download_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_status = {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL};
+    static const httpd_uri_t uri_mode = {.uri = "/api/mode", .method = HTTP_GET, .handler = mode_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_stream = {.uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL};
 
     (void)httpd_register_uri_handler(s_server, &uri_index);
@@ -761,6 +879,7 @@ esp_err_t xiaozhi_http_init(void)
     (void)httpd_register_uri_handler(s_server, &uri_list);
     (void)httpd_register_uri_handler(s_server, &uri_dl);
     (void)httpd_register_uri_handler(s_server, &uri_status);
+    (void)httpd_register_uri_handler(s_server, &uri_mode);
     (void)httpd_register_uri_handler(s_server, &uri_stream);
 
     http_log_url();
