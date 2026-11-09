@@ -1,5 +1,7 @@
 #include "xiaozhi_lvgl.h"
 
+#include <string.h>
+
 /* 默认显示界面 */
 void xiaozhi_lvgl_show_init(void);
 
@@ -23,6 +25,193 @@ static lv_display_t *lvgl_disp = NULL;
 
 lv_obj_t *qrcode = NULL;
 lv_obj_t *screen = NULL;
+
+/* 公用屏幕对象：全项目唯一入口，避免各模块各自 lv_screen_active() */
+lv_obj_t *xiaozhi_lvgl_screen(void)
+{
+    if (screen == NULL) {
+        screen = lv_screen_active();
+    }
+    return screen;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 视频视图：把 LVGL 图像对象的细节全部收在本文件                                */
+/*   业务侧（camview）只提供一块 RGB565 像素缓冲 + 尺寸，不再出现 lv_* 调用。   */
+/* -------------------------------------------------------------------------- */
+
+#define XIAOZHI_LVGL_VIDEO_BORDER_COLOR 0x303030
+
+static lv_obj_t *s_video_img = NULL;
+static lv_image_dsc_t s_video_dsc;
+static int s_video_w = 0;
+static int s_video_h = 0;
+static bool s_video_fullscreen = false;
+static int s_video_offset_x = 0;
+static int s_video_offset_y = 0;
+static bool s_video_visible = false;
+
+/* 用外部缓冲填 lv_image_dsc_t（不拷贝像素） */
+static void xiaozhi_lvgl_video_fill_dsc(const void *rgb565, int w, int h)
+{
+    memset(&s_video_dsc, 0, sizeof(s_video_dsc));
+    s_video_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_video_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_video_dsc.header.w = w;
+    s_video_dsc.header.h = h;
+    s_video_dsc.header.stride = w * (int)sizeof(uint16_t);
+    s_video_dsc.data_size = (uint32_t)((size_t)w * (size_t)h * sizeof(uint16_t));
+    s_video_dsc.data = (const uint8_t *)rgb565;
+}
+
+/* 尺寸/对齐/边框/层级（调用方必须已持 LVGL 端口锁） */
+static void xiaozhi_lvgl_video_apply_style(void)
+{
+    lv_obj_set_size(s_video_img, s_video_w, s_video_h);
+    if (s_video_fullscreen) {
+        /* 全屏：铺满整个屏幕、无边框、置顶（标题/emoji/文本被画面覆盖） */
+        lv_obj_align(s_video_img, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_border_width(s_video_img, 0, 0);
+    } else {
+        lv_obj_align(s_video_img, LV_ALIGN_TOP_RIGHT, -s_video_offset_x, s_video_offset_y);
+        lv_obj_set_style_border_width(s_video_img, 1, 0);
+        lv_obj_set_style_border_color(s_video_img, lv_color_hex(XIAOZHI_LVGL_VIDEO_BORDER_COLOR), 0);
+    }
+    lv_obj_set_scrollable(s_video_img, false);
+    lv_obj_set_style_radius(s_video_img, 0, 0);
+    lv_obj_set_style_pad_all(s_video_img, 0, 0);
+    lv_obj_set_hidden(s_video_img, !s_video_visible);
+    lv_obj_move_foreground(s_video_img);
+}
+
+bool xiaozhi_lvgl_video_is_open(void)
+{
+    return s_video_img != NULL;
+}
+
+bool xiaozhi_lvgl_video_is_visible(void)
+{
+    return s_video_visible;
+}
+
+esp_err_t xiaozhi_lvgl_video_open(const xiaozhi_lvgl_video_cfg_t *cfg)
+{
+    if (cfg == NULL || cfg->rgb565 == NULL || cfg->w <= 0 || cfg->h <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 形态变化（全屏 ↔ 叠加）必须重建对象，尺寸变化 rebind 即可 */
+    if (s_video_img != NULL && cfg->fullscreen != s_video_fullscreen) {
+        esp_err_t err = xiaozhi_lvgl_video_close();
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    s_video_w = cfg->w;
+    s_video_h = cfg->h;
+    s_video_fullscreen = cfg->fullscreen;
+    s_video_offset_x = cfg->offset_x;
+    s_video_offset_y = cfg->offset_y;
+    xiaozhi_lvgl_video_fill_dsc(cfg->rgb565, cfg->w, cfg->h);
+
+    if (!lvgl_port_lock(1000)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_video_img == NULL) {
+        lv_obj_t *scr = xiaozhi_lvgl_screen();
+        if (scr == NULL) {
+            lvgl_port_unlock();
+            return ESP_ERR_INVALID_STATE;
+        }
+        s_video_img = lv_image_create(scr);
+        if (s_video_img == NULL) {
+            lvgl_port_unlock();
+            return ESP_ERR_NO_MEM;
+        }
+        s_video_visible = true;
+    }
+    lv_image_set_src(s_video_img, &s_video_dsc);
+    xiaozhi_lvgl_video_apply_style();
+    lv_obj_invalidate(s_video_img);
+    lvgl_port_unlock();
+    return ESP_OK;
+}
+
+esp_err_t xiaozhi_lvgl_video_rebind(const void *rgb565, int w, int h)
+{
+    if (s_video_img == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (rgb565 == NULL || w <= 0 || h <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!lvgl_port_lock(500)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_video_w = w;
+    s_video_h = h;
+    xiaozhi_lvgl_video_fill_dsc(rgb565, w, h);
+    lv_image_set_src(s_video_img, &s_video_dsc);
+    xiaozhi_lvgl_video_apply_style();
+    lv_obj_invalidate(s_video_img);
+    lvgl_port_unlock();
+    return ESP_OK;
+}
+
+esp_err_t xiaozhi_lvgl_video_close(void)
+{
+    if (s_video_img == NULL) {
+        s_video_visible = false;
+        return ESP_OK;
+    }
+    if (!lvgl_port_lock(500)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    lv_obj_delete(s_video_img);
+    s_video_img = NULL;
+    s_video_visible = false;
+    lvgl_port_unlock();
+    return ESP_OK;
+}
+
+esp_err_t xiaozhi_lvgl_video_update(void (*paint)(void *ctx), void *ctx, uint32_t timeout_ms)
+{
+    if (s_video_img == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!lvgl_port_lock(timeout_ms)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    /* 等锁期间视图可能已被关闭，重新确认一次 */
+    if (s_video_img == NULL) {
+        lvgl_port_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (paint != NULL) {
+        paint(ctx);
+    }
+    lv_obj_invalidate(s_video_img);
+    lvgl_port_unlock();
+    return ESP_OK;
+}
+
+void xiaozhi_lvgl_video_set_visible(bool visible)
+{
+    s_video_visible = visible;
+    if (s_video_img == NULL) {
+        return;
+    }
+    if (!lvgl_port_lock(100)) {
+        return;
+    }
+    lv_obj_set_hidden(s_video_img, !visible);
+    if (visible) {
+        lv_obj_move_foreground(s_video_img);
+        lv_obj_invalidate(s_video_img);
+    }
+    lvgl_port_unlock();
+}
 
 lv_obj_t *title_label = NULL;
 lv_obj_t *emoji_label = NULL;
@@ -114,13 +303,17 @@ void xiaozhi_lvgl_show_hello_world(void)
     // ! lvgl操作屏幕对象是 非原子性
     // 上锁
     lvgl_port_lock(0);
-    // 获取屏幕对象
-    lv_obj_t *screen = lv_screen_active();
+    // 获取屏幕对象（公用入口，不再各自 lv_screen_active()）
+    lv_obj_t *scr = xiaozhi_lvgl_screen();
+    if (scr == NULL) {
+        lvgl_port_unlock();
+        return;
+    }
 
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x003a57), 0);
-    lv_obj_set_style_text_color(screen, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x003a57), 0);
+    lv_obj_set_style_text_color(scr, lv_color_hex(0xffffff), 0);
     // 创建label标签，用于显示文本内容
-    lv_obj_t *label = lv_label_create(screen);
+    lv_obj_t *label = lv_label_create(scr);
     // 设置对齐方式  set_align相对于父元素对齐
     lv_obj_set_align(label, LV_ALIGN_CENTER);
     lv_label_set_text(label, "Hello world");
@@ -133,9 +326,13 @@ void xiaozhi_lvgl_show_qrcode(char *qrcode_data)
 {
     // 上锁
     lvgl_port_lock(0);
-    lv_obj_t *screen = lv_screen_active();
+    lv_obj_t *scr = xiaozhi_lvgl_screen();
+    if (scr == NULL) {
+        lvgl_port_unlock();
+        return;
+    }
     // 创建一个qrcode对象
-    qrcode = lv_qrcode_create(screen);
+    qrcode = lv_qrcode_create(scr);
     // 设置居中
     lv_obj_center(qrcode);
     // 设置大小
