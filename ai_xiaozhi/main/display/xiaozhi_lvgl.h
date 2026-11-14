@@ -73,6 +73,13 @@ void xiaozhi_lvgl_set_text(char *text);
 /* 修改emoji的方法 */
 void xiaozhi_lvgl_set_emoji(char *emoji_name);
 
+/* 底部推流地址条（局域网 Web 地址，如 "http://10.62.113.139/"）：
+ * SW3 单击调用本函数在“显示 / 隐藏”之间切换；显示时固定占屏幕最下一行
+ * （宽 320、高 20），并置顶到标题/文本/监控全屏画面之上。
+ * 地址取自 xiaozhi_http_url()，每次显示时重新读取（WiFi 重连换 IP 也能跟上）；
+ * 未拿到 IP 时显示提示文案。返回切换后的可见状态（界面未就绪时返回 false）。 */
+bool xiaozhi_lvgl_toggle_stream_url(void);
+
 /* 修改标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"），由 xiaozhi_time 每秒调用 */
 void xiaozhi_lvgl_set_datetime(const char *datetime);
 

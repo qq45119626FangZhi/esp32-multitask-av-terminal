@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "xiaozhi_http.h"
+
 /* 默认显示界面 */
 void xiaozhi_lvgl_show_init(void);
 
@@ -33,6 +35,30 @@ lv_obj_t *xiaozhi_lvgl_screen(void)
         screen = lv_screen_active();
     }
     return screen;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 底部推流地址条（SW3 单击显示 / 再点隐藏）                                     */
+/*   1. 位置固定在屏幕最下一行（宽 320、高 20），半透明深色底 + 白字；           */
+/*   2. 显示时调 lv_obj_move_foreground() 置顶：标题、emoji、文本、监控全屏画面  */
+/*      之上都能盖住；                                                            */
+/*   3. 监控画面每次 open/rebind 都会把自己置顶，所以视频视图那边也补了一次       */
+/*      “把地址条重新提上来”（见 xiaozhi_lvgl_video_apply_style）。              */
+/* -------------------------------------------------------------------------- */
+#define XIAOZHI_LVGL_URL_BAR_H      20
+#define XIAOZHI_LVGL_URL_BAR_BG     0x202020
+#define XIAOZHI_LVGL_URL_BAR_FG     0xFFFFFF
+
+static lv_obj_t *s_url_bar = NULL;   /* 底条容器（懒创建，创建后常驻并隐藏） */
+static lv_obj_t *s_url_label = NULL; /* 底条里的地址文本 */
+static bool s_url_visible = false;   /* 当前是否显示 */
+
+/* 地址条显示中时把它提回最上层（调用前须已持 LVGL 锁） */
+static void xiaozhi_lvgl_url_raise(void)
+{
+    if (s_url_visible && s_url_bar != NULL) {
+        lv_obj_move_foreground(s_url_bar);
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -82,6 +108,8 @@ static void xiaozhi_lvgl_video_apply_style(void)
     lv_obj_set_style_pad_all(s_video_img, 0, 0);
     lv_obj_set_hidden(s_video_img, !s_video_visible);
     lv_obj_move_foreground(s_video_img);
+    /* 画面置顶后要把底部地址条再提回来，否则全屏预览会盖住地址条 */
+    xiaozhi_lvgl_url_raise();
 }
 
 bool xiaozhi_lvgl_video_is_open(void)
@@ -208,6 +236,8 @@ void xiaozhi_lvgl_video_set_visible(bool visible)
     lv_obj_set_hidden(s_video_img, !visible);
     if (visible) {
         lv_obj_move_foreground(s_video_img);
+        /* 画面重新显示时同样把底部地址条提回最上层 */
+        xiaozhi_lvgl_url_raise();
         lv_obj_invalidate(s_video_img);
     }
     lvgl_port_unlock();
@@ -452,6 +482,85 @@ void xiaozhi_lvgl_show_init(void)
     lv_obj_align_to(text_label, emoji_label, LV_ALIGN_OUT_BOTTOM_MID, 0, 30);
     // 解锁
     lvgl_port_unlock();
+}
+
+/* 创建底部地址条（懒创建；调用前须已持 LVGL 锁）。
+ * 屏幕未就绪（xiaozhi_lvgl_screen() 返回 NULL）时什么都不做，s_url_bar 保持 NULL。 */
+static void xiaozhi_lvgl_url_create(void)
+{
+    lv_obj_t *scr = xiaozhi_lvgl_screen();
+    if (scr == NULL) {
+        return;
+    }
+    s_url_bar = lv_obj_create(scr);
+    if (s_url_bar == NULL) {
+        return;
+    }
+    /* 纯色底条：去圆角/边框/内边距，固定贴在屏幕最下一行 */
+    lv_obj_set_style_radius(s_url_bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_url_bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_url_bar, 0, LV_PART_MAIN);
+    lv_obj_set_scrollbar_mode(s_url_bar, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scrollable(s_url_bar, false);
+    lv_obj_set_style_bg_color(s_url_bar, lv_color_hex(XIAOZHI_LVGL_URL_BAR_BG), 0);
+    lv_obj_set_style_bg_opa(s_url_bar, LV_OPA_80, 0); /* 半透明，监控画面上也看得清 */
+    lv_obj_set_size(s_url_bar, LCD_H_RES, XIAOZHI_LVGL_URL_BAR_H);
+    lv_obj_align(s_url_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+
+    s_url_label = lv_label_create(s_url_bar);
+    /* puhui_14_1 同时含 ASCII 与中文字形，地址与提示文案都能显示 */
+    lv_obj_set_style_text_font(s_url_label, &font_puhui_14_1, 0);
+    lv_obj_set_style_text_color(s_url_label, lv_color_hex(XIAOZHI_LVGL_URL_BAR_FG), 0);
+    lv_obj_set_width(s_url_label, LCD_H_RES - 8);
+    lv_obj_set_style_text_align(s_url_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_url_label, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_align(s_url_label, LV_ALIGN_CENTER, 0, 0);
+    lv_label_set_text(s_url_label, "");
+    /* 创建后先隐藏，等用户点 SW3 再显示 */
+    lv_obj_set_hidden(s_url_bar, true);
+}
+
+/* 刷新地址文本：每次都重新取，WiFi 重连换 IP 不会残留旧地址 */
+static void xiaozhi_lvgl_url_refresh_text(void)
+{
+    if (s_url_label == NULL) {
+        return;
+    }
+    const char *url = xiaozhi_http_url();
+    if (url == NULL || url[0] == '\0') {
+        lv_label_set_text(s_url_label, "推流地址未就绪（等待 WiFi 获取 IP）");
+        return;
+    }
+    lv_label_set_text(s_url_label, url);
+}
+
+/* 切换底部推流地址条的显示/隐藏；返回切换后的可见状态 */
+bool xiaozhi_lvgl_toggle_stream_url(void)
+{
+    if (!lvgl_port_lock(200)) {
+        return s_url_visible;
+    }
+    if (s_url_bar == NULL) {
+        xiaozhi_lvgl_url_create();
+        if (s_url_bar == NULL) {
+            lvgl_port_unlock();
+            ESP_LOGW(TAG, "url bar create failed (screen not ready)");
+            return false;
+        }
+    }
+    s_url_visible = !s_url_visible;
+    if (s_url_visible) {
+        xiaozhi_lvgl_url_refresh_text();
+        lv_obj_set_hidden(s_url_bar, false);
+        xiaozhi_lvgl_url_raise(); /* 覆盖标题/文本/监控全屏画面 */
+    } else {
+        lv_obj_set_hidden(s_url_bar, true);
+    }
+    /* 隐藏时也要标脏，让底下的原界面重新画回来 */
+    lv_obj_invalidate(s_url_bar);
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "stream url bar %s", s_url_visible ? "shown" : "hidden");
+    return s_url_visible;
 }
 
 /* 修改标题的方法 */

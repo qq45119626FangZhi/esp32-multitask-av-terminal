@@ -155,6 +155,9 @@ void adc_button_cb(void *arg, void *usr_data)
 #if XIAOZHI_APPMODE_SW3_SINGLE_SWITCH
             // 切换工作模式：语音 -> 门铃 -> 监控 -> 语音
             xiaozhi_appmode_button_switch();
+#else
+            // SW3 单击：显示/隐藏屏幕最下一行的推流地址（显示时在其它 UI 之上）
+            xiaozhi_lvgl_toggle_stream_url();
 #endif
             break;
         case SW3_LONG_PRESS_START:
