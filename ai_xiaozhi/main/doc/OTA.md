@@ -79,6 +79,7 @@
 - `sdkconfig`：`CONFIG_PARTITION_TABLE_CUSTOM=y`（`partitions.csv`）、`CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y`、`CONFIG_ESPTOOLPY_FLASHMODE_QIO`（实际烧录用 `dio/80m`）。
 - `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` **未开启**。
 
+
 ### 4.2 镜像体积实测
 
 | 产物 | 大小 | 说明 |
@@ -132,36 +133,39 @@ HTTP 服务器现状（改造前必须知道）：
 nvs,      data, nvs,     0x9000,   0x6000,
 otadata,  data, ota,     0xf000,   0x2000,
 phy_init, data, phy,     0x11000,  0x1000,
-ota_0,    app,  ota_0,   0x12000,  0x3CE000,
-ota_1,    app,  ota_1,   0x3E0000, 0x3CE000,
-model,    data,        , 0x7AC000, 0x50000,
+model,    data, spiffs,  0x12000,  0x4E000,
+ota_0,    app,  ota_0,   0x60000,  0x3D0000,
+ota_1,    app,  ota_1,   0x430000, 0x3D0000,
 ```
+
+> ⚠️ 两条硬约束（第一版写错过，编译报 `Partitions overlap` / `Offset not aligned`）：
+> ① **app 分区 offset 必须 64 KB(0x10000) 对齐**、size 必须 4 KB 对齐；
+> ② 相邻分区不能重叠（`0x60000 + 0x3D0000 = 0x430000`，`0x430000 + 0x3D0000 = 0x800000` 正好到 8 MiB 末尾）。
+> 把 `model`（data 类型，只需 4 KB 对齐）放到 app 之前，可以让 ota_0 对齐到 0x60000，多出 56 KB 给 app 槽。
 
 | 分区 | 偏移 | 大小 | 与现状对比 |
 |---|---|---|---|
 | nvs | 0x009000 | 24 KB | **不变 → WiFi 配网信息可保留** |
 | otadata | 0x00F000 | 8 KB | **新增**（记录"下次启动走哪个槽"） |
 | phy_init | 0x011000 | 4 KB | 偏移后移（内容可自动重建） |
-| ota_0 | 0x012000 | 3,993,600 B（3.81 MiB） | 由 factory 拆分而来 |
-| ota_1 | 0x3E0000 | 3,993,600 B（3.81 MiB） | 新增 |
-| model | 0x7AC000 | 320 KB | 大小不变，**偏移变了 → 必须重烧 `srmodels.bin`** |
-| 余量 | 0x7FC000 | 16 KB | 预留 |
+| model | 0x012000 | 312 KB（0x4E000） | 由 flash 尾部移到 app 之前，**必须重烧 `srmodels.bin`** |
+| ota_0 | 0x060000 | 3,997,696 B（3.81 MiB） | 由 factory 拆分而来 |
+| ota_1 | 0x430000 | 3,997,696 B（3.81 MiB） | 新增 |
+| — | 0x800000 | — | 8 MiB 末尾，恰好占满 |
 
 ### 5.2 容量测算（关键风险）
 
-- 每槽 3,993,600 B − 当前 app 3,959,056 B = **34,544 B（0.9%）余量**。
-- `srmodels.bin` 291,043 B vs model 分区 327,680 B → 36,637 B 余量（正常）。
-- 结论：**现在刚好放得下，但没有任何成长空间**。一旦 app 涨 34 KB 就编译不过（`region overflowed`）。
+- 每槽 3,997,696 B − 当前 app 3,959,056 B = **38,640 B（0.98%）余量**（开启 -Os 并删掉 image.jpg 后余量会明显变大）。
+- `srmodels.bin` 291,043 B vs model 分区 319,488 B → 28,445 B 余量（正常）。
+- 8 MiB flash 在"双 OTA 槽 + 320 KB 模型"下，3.81 MiB/槽已是最大值；再大只能换 16 MB 模组。
+- 结论：能放下，但成长空间有限。建议持续关注 `idf.py size`，**app 控制在 3.7 MiB 以内**。
 
-体积优化建议（实施前先做，按收益从高到低）：
+体积优化（已落地 + 后续可做）：
 
-1. `idf.py size-components` 先看清占用最大的组件（`esp-sr/afe`、`esp-dl`、`lvgl`、`78__xiaozhi-fonts` 是重点怀疑对象）；
-2. `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`（-Os）替代默认优化，通常可省几十~几百 KB；
-3. 字体：`main/display/xiaozhi_lvgl.c` 用到 `font_puhui_14_1`（全字库，约 300~350 KB rodata），把界面文案收敛到常用字/改用 basic 子集可省一大截；
-4. 去掉未使用的组件/大表（例如仅被 `xiaozhi_lcd_show()` 用到、且启动后不再使用的示例图 `image.jpg` 解码链）。
-5. 目标：**app ≤ 3.6 MiB**，这样每槽留 ≥200 KB 余量，后续加功能不会立刻撞墙。
-
-> 若坚持不瘦身，也可把 `model` 缩到 `0x48000`（294,912 B，仅比 291,043 B 多 3.8 KB），每槽可到 3.83 MiB（余量 50 KB）——但模型侧几乎没有余量，换唤醒词就要重新算账，不推荐。
+1. ✅ `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`（-Os）替代原来的 Debug 优化；
+2. ✅ 删除无调用的 `xiaozhi_lcd_show_image()` 与 `EMBED_FILES image.jpg`（省 43.7 KB）；
+3. 后续：字体 `font_puhui_14_1` 是全字库（约 300 KB rodata），若把界面文案收敛可再省一大截；
+4. 后续：`idf.py size-components` 查大件，删未使用组件。
 
 ### 5.3 迁移步骤（保留配网信息）
 
@@ -176,8 +180,8 @@ esptool.py --chip esp32s3 -p COM6 -b 460800 erase_region 0xF000 0x2000
 esptool.py --chip esp32s3 -p COM6 -b 460800 write_flash `
   0x0      build\bootloader\bootloader.bin `
   0x8000   build\partition_table\partition-table.bin `
-  0x12000  build\atguigu_aixiaozhi.bin `
-  0x7AC000 build\srmodels\srmodels.bin
+  0x12000  build\srmodels\srmodels.bin `
+  0x60000  build\atguigu_aixiaozhi.bin
 ```
 
 - **不要** `idf.py erase-flash`：会把 `nvs`（WiFi 凭据）一起清掉，需要重新配网。
@@ -424,7 +428,7 @@ btnPickFile → Intent ACTION_OPEN_DOCUMENT (type=application/octet-stream)
 
 ---
 
-## 12. 待确认问题（请拍板后我再动手）
+## 12. 待确认问题（已于 2026-11-14 全部拍板，结论见第 14 章）
 
 | # | 问题 | 选项 / 我的建议 |
 |---|---|---|
@@ -466,3 +470,120 @@ curl http://10.62.113.139/api/ota/status
 > 是的，**能被 bootloader 启动的固件必须在 flash 的 app/OTA 分区里**；
 > PSRAM 和 SD 卡只能"存放/中转升级包"，写进 flash 之后重启才生效。
 > 因此推荐的做法是：手机 →（HTTP）→ 4 KB 小块直接写 OTA 分区；SD 卡作为"设备端包仓库"给列表用。
+
+---
+
+## 14. 实现记录（v0.2，2026-11-14 已落地）
+
+### 14.1 拍板结论
+
+| # | 结论 |
+|---|---|
+| Q1 | **先瘦身再上**：`-Os`（`CONFIG_COMPILER_OPTIMIZATION_SIZE`）+ 删除无调用的 `image.jpg`（43.7 KB）+ 每槽 3.81 MiB |
+| Q2 | 手机推的包**同时保存到 `/sdcard/OTA/`**；列表点它 → 从卡读 → 写 flash → 安装；**下位机屏幕显示进度条** |
+| Q3 | 新增专用列表接口 `GET /api/ota/list`（带镜像内版本号） |
+| Q4 | **不加鉴权** |
+| Q5 | **开启回滚保护**（`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` + 启动末尾 `mark_app_valid`） |
+| Q6 | 升级成功后设备**自动重启**（1.5 s 延迟，先发完 HTTP 响应） |
+| Q7 | `CMakeLists VERSION 1.0.0`，首页显示 `V1.0`，`/api/status` 返回 `1.0.0` |
+| Q8 | 最下一行共用：地址条（层级最高，左对齐）`上位机连接：http://<实际IP>/` + 右下角 `V1.0` |
+
+### 14.2 设备端改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `partitions.csv` | 改为 `nvs/otadata/phy_init/ota_0/ota_1/model`；`model` 的 subtype 由留空改成 `spiffs`（避免与 otadata 同 type/subtype 歧义，`esp_srmodel_init` 按 label 查找不受影响） |
+| `sdkconfig` | `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`（原 DEBUG）、`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` |
+| `CMakeLists.txt` | `project(atguigu_aixiaozhi VERSION 1.0.0)` |
+| `main/CMakeLists.txt` | 新增 `ota/xiaozhi_ota.c`、`INCLUDE_DIRS "ota"`；移除 `EMBED_FILES image.jpg` |
+| `main/ota/xiaozhi_ota.c/.h` | **新增**：状态机、`esp_ota_*` 写入、SD 读包安装、落卡、进度、版本/槽位、重启调度、mark valid |
+| `main/internet/xiaozhi_http.c` | 新增 5 个 `/api/ota/*` 路由；`max_uri_handlers` 10→16；`recv_wait_timeout` 3→10；`/api/status` 增加 `ver/slot/ota`；升级期间 `/stream` 返回 503；`xiaozhi_http_url()` 每次调用重读 netif（地址一定是实际 IP） |
+| `main/display/xiaozhi_lvgl.c/.h` | 右下角 `V1.0`、居中 OTA 进度面板、地址条文案改 `上位机连接：<url>`（左对齐）、层级管理 `xiaozhi_lvgl_overlay_raise()` |
+| `main/display/xiaozhi_lcd.c/.h` | 删除死代码 `xiaozhi_lcd_show_image()`（省 flash） |
+| `main/main.c` | `xiaozhi_ota_init()`（SD 之后 / HTTP 之前）、`xiaozhi_lvgl_set_version()`、`app_main` 末尾 `xiaozhi_ota_mark_valid()` |
+
+### 14.3 设备端接口最终形态
+
+| 方法 | 路径 | 参数 | 说明 |
+|---|---|---|---|
+| GET | `/api/status` | — | 新增 `"ver":"1.0.0"`、`"slot":"ota_0"`、`"ota":"idle\|busy"` |
+| GET | `/api/ota/list` | — | `{"ver","slot","pkgs":[{"name","path","size","ver","valid"}]}` |
+| POST | `/api/ota/apply` | `?path=OTA/xxx.bin` | 从 SD 读包安装（同步，返回时设备即将重启） |
+| POST | `/api/ota/upload` | `?name=xxx.bin&save=1`，body=原始 bin | 边收边写 flash，同时落卡；`save=0` 只安装不落卡 |
+| GET | `/api/ota/status` | — | `{"state","pct","done","total","msg","src","ver","slot"}` |
+| POST | `/api/ota/reboot` | — | 手动重启 |
+
+设计要点：
+
+- 两条路径都在 **httpd 任务**里同步执行（httpd 栈在内部 RAM，满足 flash 写期间关 cache 的要求）；
+- 分块缓冲是 `xiaozhi_ota.c` 里的 **4 KB 静态 .bss**（内部 RAM），不用 PSRAM、不做运行时 malloc；
+- 开始写之前自动 `xiaozhi_appmode_request(VOICE)` 并等 500 ms，先退出监控模式（停摄像头/录像）；
+- 只有 `esp_ota_end()` 校验通过才 `esp_ota_set_boot_partition()`，任何失败都保持原固件可启动；
+- 落卡失败只降级为"不保存副本"，不影响安装。
+
+### 14.4 Android 端改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `ui/OtaActivity.java` | **新增**：OTA 页（包列表点选安装、SAF 选手机文件推送、进度、当前版本） |
+| `ui/OtaAdapter.java` | **新增**：包列表适配器（名称 + `v1.1.0 · 3.8 MB`） |
+| `data/OtaApi.java` | **新增**：`fetchInfo/apply/upload/reboot`，定长流式上传 + 长超时（240 s） |
+| `data/OtaPackage.java`、`data/OtaInfo.java` | **新增**：包与列表数据模型 |
+| `viewmodel/OtaViewModel.java` | **新增**：刷新列表、安装、上传（含"大小未知先落缓存"分支）、成功后等设备重启再刷新 |
+| `res/layout/activity_ota.xml`、`item_ota_package.xml` | **新增** |
+| `res/layout/activity_main.xml` | 底部最下一行新增整宽「OTA 升级」按钮（`btnOta`） |
+| `ui/MainActivity.java` | `btnOta` → `OtaActivity` |
+| `res/values/strings.xml`、`AndroidManifest.xml` | 新增文案与 `OtaActivity` 注册 |
+
+交互约定：
+
+- **功能1**（点设备上的包）：弹确认框 → `POST /api/ota/apply`；
+- **功能2**（选手机文件）：SAF 选 `.bin` → 校验后缀/大小（≤4 MB）→ 上传并显示真实百分比 → 设备写入完成后自动重启；
+- 安装阶段（设备写 flash）App 显示**不确定进度**并提示"约 20~40 秒，请勿断电"，因为此时设备 httpd 任务被占用、无法回报百分比（百分比在下位机屏幕上）；
+- 升级期间按钮禁用、列表点击被拦截，避免并发第二个请求。
+
+### 14.5 升级一次的操作步骤（首次迁移 + 日常升级）
+
+**首次（必须 USB，仅一次）**
+
+```powershell
+& C:\Espressif\tools\Microsoft.v5.3.4.PowerShell_profile.ps1
+cd f:\C202606\project\ESP\ai_xiaozhi
+idf.py build            # 用户手动编译
+# 擦掉 otadata 位置（原来是 phy_init，必须清零，否则可能选错启动槽）
+esptool.py --chip esp32s3 -p COM6 -b 460800 erase_region 0xF000 0x2000
+esptool.py --chip esp32s3 -p COM6 -b 460800 write_flash `
+  0x0      build\bootloader\bootloader.bin `
+  0x8000   build\partition_table\partition-table.bin `
+  0x12000  build\srmodels\srmodels.bin `
+  0x60000  build\atguigu_aixiaozhi.bin
+```
+
+上电后串口应出现：
+
+```
+I (xxx) ota: version=1.0.0 slot=ota_0 next=ota_1(3904 KB) sd=ready
+I (xxx) ota: mark app valid (normal): ESP_OK
+```
+
+屏幕右下角显示 `V1.0`；SW3 单击显示 `上位机连接：http://<实际IP>/`。
+
+**日常升级（两条都行）**
+
+1. 手机 → OTA 页 → 「选择手机文件并升级」→ 选 `build/atguigu_aixiaozhi.bin`（**不要**选 merge 后的全片镜像）；
+2. 或把 bin 拷到 SD 卡的 `/OTA/` 目录 → 设备上点列表里的包安装。
+
+升级后：设备屏幕显示进度 → 自动重启 → 首页版本号变为新版本；`/api/status` 的 `slot` 会在 `ota_0`/`ota_1` 之间轮换。
+
+### 14.6 仍需实测确认的点
+
+| # | 项目 | 判据 |
+|---|---|---|
+| 1 | 首次迁移能否正常启动 | 串口打印 `slot=ota_0`、`next=ota_1`；配网信息仍在（NVS 偏移未变） |
+| 2 | `-Os` 后体积 | `idf.py size` 的 app 体积应明显小于 3.81 MiB（留 ≥200 KB 余量更安全） |
+| 3 | 手机推送升级 | 进度到 100% → 设备屏幕进度条走完 → 重启 → 版本号变化 |
+| 4 | SD 包安装 | 列表显示版本号；点击后设备重启生效；旧包可用来回退 |
+| 5 | 断网/杀 App 中断上传 | 设备不重启、仍跑旧版本，可重新升级 |
+| 6 | 断电测试 | 写一半断电，重新上电仍能启动旧版本 |
+| 7 | 错误包 | 全片镜像 / 非 bin → 400 拒绝，运行中的固件不受影响 |
+| 8 | 回滚保护 | 新固件能打印 `mark app valid (pending verify): ESP_OK`；不会出现"升级后自动回退" |

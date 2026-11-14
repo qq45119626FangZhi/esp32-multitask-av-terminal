@@ -56,6 +56,8 @@ typedef struct {
 #define XIAOZHI_APPMODE_SW3_SINGLE_SWITCH   0
 /* SW2 长按触发门铃（同时切到门铃模式） */
 #define XIAOZHI_APPMODE_SW2_LONG_DOORBELL   1
+/* SW2 双击：打开/关闭“设备详情页”（版本 / Flash / PSRAM / SD） */
+#define XIAOZHI_APPMODE_SW2_DOUBLE_DETAIL   1
 /* ASR 文本兜底：云端没有下发 Mode.SetMode 时，直接用识别文本关键词切模式（默认开启） */
 #define XIAOZHI_APPMODE_STT_FALLBACK        1
 

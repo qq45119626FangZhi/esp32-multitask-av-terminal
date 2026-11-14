@@ -73,12 +73,29 @@ void xiaozhi_lvgl_set_text(char *text);
 /* 修改emoji的方法 */
 void xiaozhi_lvgl_set_emoji(char *emoji_name);
 
-/* 底部推流地址条（局域网 Web 地址，如 "http://10.62.113.139/"）：
+/* 底部推流地址条（形如 "上位机连接：http://10.41.181.139/"）：
  * SW3 单击调用本函数在“显示 / 隐藏”之间切换；显示时固定占屏幕最下一行
- * （宽 320、高 20），并置顶到标题/文本/监控全屏画面之上。
- * 地址取自 xiaozhi_http_url()，每次显示时重新读取（WiFi 重连换 IP 也能跟上）；
+ * （宽 320、高 20），并置顶到标题/文本/监控全屏画面之上（层级最高）。
+ * 地址取自 xiaozhi_http_url()，每次显示时重新读取设备实际 IP（WiFi 重连换 IP 也能跟上）；
  * 未拿到 IP 时显示提示文案。返回切换后的可见状态（界面未就绪时返回 false）。 */
 bool xiaozhi_lvgl_toggle_stream_url(void);
+
+/* 记录固件版本（如 "V1.0"），由 main.c 在 OTA 模块初始化后写入。
+ * 首页不再常驻显示版本号，改在“设备详情页”（SW2 双击打开）里查看。 */
+void xiaozhi_lvgl_set_version(const char *ver);
+
+/* 设备详情页（模态，4 行：版本 / Flash / PSRAM / SD）。
+ * SW2 双击调用本函数在“打开 / 关闭”之间切换；打开时永远是最上层
+ * （盖住普通界面、监控全屏画面、升级面板与底部地址条），数值每次打开时重新采集。
+ * 返回切换后的打开状态（界面未就绪时返回 false）。 */
+bool xiaozhi_lvgl_toggle_device_detail(void);
+bool xiaozhi_lvgl_device_detail_is_open(void);
+
+/* OTA 升级进度面板（居中，覆盖在标题/文本/监控画面之上，但在地址条之下）：
+ * show(pct, "接收中"/"写入中"/"校验中"/"升级完成，正在重启…") 显示并刷新，
+ * hide() 收起。由 main/ota/xiaozhi_ota.c 在刷写过程中调用。 */
+void xiaozhi_lvgl_ota_progress_show(int pct, const char *text);
+void xiaozhi_lvgl_ota_progress_hide(void);
 
 /* 修改标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"），由 xiaozhi_time 每秒调用 */
 void xiaozhi_lvgl_set_datetime(const char *datetime);
