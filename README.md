@@ -444,11 +444,8 @@ AI语音聊天，视频监控项目
   
   2、蓝牙wifi 低功耗蓝牙（基于 GATT）传输方式，二维码扫描配网，SW3重新复位配网，需要重新扫描连接，配网成功，自动连接已配置的wifi
 
- <img width="394" height="685" alt="image" src="https://github.com/user-attachments/assets/565fc6bd-4358-458e-8722-270f7d6906c2" />
-
-  <img width="389" height="402" alt="image" src="https://github.com/user-attachments/assets/b2d77b5d-301a-487d-a1c6-22289bf15e7b" />
-
- <img width="385" height="537" alt="image" src="https://github.com/user-attachments/assets/b215888d-e146-4eaf-b801-4a2464052c76" />
+ <img width="350" height="637" alt="image" src="https://github.com/user-attachments/assets/9b38d554-7205-4fac-aced-2e644865eba2" />
+ <img width="342" height="567" alt="image" src="https://github.com/user-attachments/assets/0eab073c-bad6-485b-929b-bbb1eecfc551" />
 
   
   3、LVGL渲染 ，配网成功，欢迎页面，也是语音交互页面，可语音切换模式，按键切换模式
@@ -486,7 +483,7 @@ AI语音聊天，视频监控项目
 
 安卓界面
 
-<img width="387" height="823" alt="image" src="https://github.com/user-attachments/assets/dc7164fd-85b0-4913-9279-0e9b85900c21" />
+<img width="364" height="806" alt="image" src="https://github.com/user-attachments/assets/666c1888-6da7-4239-b76f-bc71c928c962" />
 <img width="380" height="814" alt="image" src="https://github.com/user-attachments/assets/911c1bb3-70bd-45c1-bcbb-5aa088538512" />
 <img width="1260" height="2800" alt="6544abf787e319ba6407cc297d8cf4af" src="https://github.com/user-attachments/assets/3a5c03ad-6882-4563-b932-2130d9a4bb6d" />
 
