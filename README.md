@@ -1,6 +1,6 @@
 # esp32-multitask-av-terminal
 
-ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监控、SD 卡录像、局域网 Web 预览、Android 上位机控制、预览，OTA远程升级** 于一体。项目由一个 ESP32-S3 下位机工程和一个 Android 上位机工程组成，两者通过 HTTP/WebSocket 协同工作。
+ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监控、SD 卡录像、局域网 Web 预览、Android 上位机控制、预览下载，OTA远程升级** 于一体。项目由一个 ESP32-S3 下位机工程和一个 Android 上位机工程组成，两者通过 HTTP/WebSocket 协同工作。
 
 - 下位机：`ai_xiaozhi/`，基于 ESP-IDF 5.3.4 + FreeRTOS，负责音频采集/播放、语音识别、云端对话、摄像头预览、录像、配网、本地 HTTP 服务和 OTA。
 - 上位机：`xiaozhi-android-display/`，Android App 负责扫描二维码配网、切换工作模式、查看实时 MJPEG 预览、浏览 SD 卡文件以及发起 OTA 升级。
