@@ -1,4 +1,5 @@
 .vscode/settings.json
 */.vscode/
+.codebuddy/
 ai_xiaozhi/.vscode/
 xiaozhi-android-display/.gradle/
