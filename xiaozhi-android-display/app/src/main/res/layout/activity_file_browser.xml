@@ -74,6 +74,36 @@
         android:layout_height="1dp"
         android:background="@color/stroke" />
 
+    <!-- 下载进度：点文件后出现，显示真实百分比与已下载/总大小 -->
+    <LinearLayout
+        android:id="@+id/downloadBox"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="16dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone">
+
+        <ProgressBar
+            android:id="@+id/pbDownload"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="6dp"
+            android:max="100" />
+
+        <TextView
+            android:id="@+id/tvDownload"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:ellipsize="middle"
+            android:singleLine="true"
+            android:textColor="@color/textSub"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <TextView
         android:id="@+id/tvFooter"
         android:layout_width="match_parent"

@@ -1,13 +1,11 @@
 package com.xiaozhi.display.ui;
 
 import android.Manifest;
-import android.app.DownloadManager;
-import android.content.Context;
 import android.content.pm.PackageManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.widget.Toast;
 
@@ -21,7 +19,6 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import com.xiaozhi.display.R;
 import com.xiaozhi.display.data.DeviceConfig;
 import com.xiaozhi.display.data.SdEntry;
-import com.xiaozhi.display.data.XiaozhiApi;
 import com.xiaozhi.display.databinding.ActivityFileBrowserBinding;
 import com.xiaozhi.display.viewmodel.Event;
 import com.xiaozhi.display.viewmodel.FileViewModel;
@@ -30,17 +27,29 @@ import java.util.List;
 
 /**
  * 二级页面：浏览板子 SD 卡目录。
- * 目录可点击进入下一级，「上一级」或系统返回键回到父目录；文件点击用系统下载器保存到下载目录。
+ * 目录可点击进入下一级，「上一级」或系统返回键回到父目录；
+ * 文件点击后在本页显示真实下载进度，下载完保存到相册/下载目录并 Toast 完整路径。
  */
 public class FileBrowserActivity extends AppCompatActivity {
 
     private static final int REQ_STORAGE = 1001;
+    /** 下载完成后进度条保留一会儿再收起 */
+    private static final long HIDE_PROGRESS_DELAY_MS = 2500L;
 
     private ActivityFileBrowserBinding binding;
     private FileViewModel viewModel;
     private FileAdapter adapter;
     private String baseUrl;
     private SdEntry pendingDownload;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hideProgress = () -> {
+        Integer p = viewModel.getProgress().getValue();
+        if (p != null && p == 100) {
+            binding.downloadBox.setVisibility(View.GONE);
+            binding.tvDownload.setText("");
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,9 +91,30 @@ public class FileBrowserActivity extends AppCompatActivity {
         viewModel.getToast().observe(this, event -> {
             String text = consume(event);
             if (text != null) {
-                Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show();
             }
         });
+
+        viewModel.getProgress().observe(this, p -> {
+            int v = p == null ? FileViewModel.PROGRESS_IDLE : p;
+            if (v == FileViewModel.PROGRESS_IDLE) {
+                binding.downloadBox.setVisibility(View.GONE);
+                return;
+            }
+            binding.downloadBox.setVisibility(View.VISIBLE);
+            if (v >= 100) {
+                binding.pbDownload.setIndeterminate(false);
+                binding.pbDownload.setProgress(100);
+                mainHandler.removeCallbacks(hideProgress);
+                mainHandler.postDelayed(hideProgress, HIDE_PROGRESS_DELAY_MS);
+            } else {
+                binding.pbDownload.setIndeterminate(false);
+                binding.pbDownload.setProgress(v);
+            }
+        });
+
+        viewModel.getProgressText().observe(this, text ->
+                binding.tvDownload.setText(text == null ? "" : text));
     }
 
     private void renderEntries(List<SdEntry> entries) {
@@ -130,6 +160,10 @@ public class FileBrowserActivity extends AppCompatActivity {
 
     /** 下载文件：API 28 及以下先申请存储权限（使用时申请） */
     private void download(SdEntry entry) {
+        if (viewModel.isDownloading()) {
+            Toast.makeText(this, "正在下载，请稍候…", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -138,30 +172,12 @@ public class FileBrowserActivity extends AppCompatActivity {
                     new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
             return;
         }
-        enqueueDownload(entry);
+        startDownload(entry);
     }
 
-    private void enqueueDownload(SdEntry entry) {
-        try {
-            String url = XiaozhiApi.downloadUrl(baseUrl, entry.getPath());
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-            request.setTitle(entry.getName());
-            request.setDescription("来自 AI小智 SD 卡");
-            request.setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, entry.getName());
-
-            DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            if (manager == null) {
-                Toast.makeText(this, "系统下载器不可用", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            manager.enqueue(request);
-            Toast.makeText(this, getString(R.string.download_started, entry.getName()),
-                    Toast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "下载失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
-        }
+    private void startDownload(SdEntry entry) {
+        mainHandler.removeCallbacks(hideProgress);
+        viewModel.download(getApplicationContext(), baseUrl, entry);
     }
 
     @Override
@@ -175,10 +191,16 @@ public class FileBrowserActivity extends AppCompatActivity {
         if (granted && pendingDownload != null) {
             SdEntry entry = pendingDownload;
             pendingDownload = null;
-            enqueueDownload(entry);
+            startDownload(entry);
         } else {
             pendingDownload = null;
             Toast.makeText(this, R.string.permission_storage_denied, Toast.LENGTH_SHORT).show();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        mainHandler.removeCallbacks(hideProgress);
+        super.onDestroy();
     }
 }

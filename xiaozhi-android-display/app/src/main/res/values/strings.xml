@@ -9,6 +9,7 @@
     <string name="btn_switch_mode">切换模式</string>
     <string name="btn_sd_files">SD 文件</string>
     <string name="btn_ota">OTA 升级</string>
+    <string name="btn_wifi_prov">WiFi 配网</string>
     <string name="sd_files_title">SD 卡文件</string>
     <string name="empty_dir">空目录</string>
     <string name="loading">加载中…</string>
@@ -38,4 +39,42 @@
     <string name="ota_need_bin">请选择 .bin 固件包（不要选合并后的全片镜像）</string>
     <string name="ota_too_big">文件过大（%1$d MB），超过 OTA 分区容量</string>
     <string name="ota_busy_hint">正在升级，请等待完成</string>
+
+    <!-- WiFi 配网页 -->
+    <string name="wifi_prov_title">WiFi 配网</string>
+    <string name="wifi_prov_back">返回</string>
+    <string name="wifi_prov_scan_qr">扫描设备二维码</string>
+    <string name="wifi_prov_search">搜索附近设备</string>
+    <string name="wifi_prov_device_none">设备：未连接</string>
+    <string name="wifi_prov_device">设备：%1$s</string>
+    <string name="wifi_prov_stage_idle">请用「扫描设备二维码」扫下位机屏幕上显示的二维码</string>
+    <string name="wifi_prov_list_title">可连接的 WiFi（由下位机扫描）</string>
+    <string name="wifi_prov_empty">还没有 WiFi 列表\n先扫描下位机屏幕上的二维码完成连接</string>
+    <string name="wifi_prov_rescan">重新扫描 WiFi</string>
+    <string name="wifi_prov_password_title">连接 %1$s</string>
+    <string name="wifi_prov_ssid">WiFi 名称（SSID）</string>
+    <string name="wifi_prov_pass">WiFi 密码</string>
+    <string name="wifi_prov_show_pass">显示密码</string>
+    <string name="wifi_prov_connect">连接</string>
+    <string name="wifi_prov_cancel">取消</string>
+    <string name="wifi_prov_done">完成</string>
+    <string name="wifi_prov_retry">留在此页</string>
+    <string name="wifi_prov_ssid_empty">WiFi 名称不能为空</string>
+    <string name="wifi_prov_pass_empty">请输入 WiFi 密码</string>
+    <string name="wifi_prov_need_permission">需要蓝牙（Android 11 及以下还需要定位）权限才能配网</string>
+    <string name="wifi_prov_no_bt">本机没有可用的蓝牙</string>
+    <string name="wifi_prov_bad_qr">二维码内容无法识别，请扫描设备屏幕上的配网二维码</string>
+    <string name="wifi_prov_no_device">附近没有找到配网设备，请确认下位机屏幕显示着二维码</string>
+    <string name="wifi_prov_pick_device">选择配网设备</string>
+    <string name="wifi_prov_success_title">配网成功</string>
+    <string name="wifi_prov_success_msg">下位机已连接到「%1$s」。</string>
+    <string name="wifi_prov_sent_title">配置已下发</string>
+    <string name="wifi_prov_sent_msg">已把「%1$s」的名称和密码发给下位机。\n设备联网后会自动结束配网并断开蓝牙，请查看设备屏幕确认。</string>
+    <string name="wifi_prov_fail_title">配网失败</string>
+
+    <!-- 二维码扫描页 -->
+    <string name="qr_scan_hint">把下位机屏幕上的二维码放入取景框</string>
+    <string name="qr_scan_cancel">取消</string>
+    <string name="qr_camera_denied">未授予相机权限，无法扫码</string>
+    <string name="qr_camera_unavailable">相机不可用</string>
 </resources>

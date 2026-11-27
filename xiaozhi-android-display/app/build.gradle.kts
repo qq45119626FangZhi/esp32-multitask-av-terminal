@@ -51,4 +51,6 @@ dependencies {
     implementation("androidx.collection:collection:1.1.0")
     implementation("androidx.lifecycle:lifecycle-runtime:2.6.1")
     implementation("androidx.lifecycle:lifecycle-common:2.6.1")
+    // 二维码扫描（纯 Java 解码，配合 Camera2 预览）
+    implementation("com.google.zxing:core:3.5.3")
 }
