@@ -375,11 +375,6 @@ powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1
 powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1 -Versions 1.0.0,2.0.0,3.0.0
 ```
 
-脚本默认加载 IDF 环境：
-
-```text
-C:\Espressif\tools\Microsoft.v5.3.4.PowerShell_profile.ps1
-```
 
 可用 `-IdfProfile` 覆盖。产物位于 `ai_xiaozhi/OTA/ai_xiaozhi_V1.0.bin` 等文件，内容即 `build\atguigu_aixiaozhi.bin` app 镜像。
 
@@ -440,42 +435,10 @@ Android 工程位于 `xiaozhi-android-display/`，采用 MVVM + ViewBinding：
 
 ---
 
-## 已知事项与维护说明
-
-1. **顶层 CMakeLists 缺失**：当前工作树只有 `main/CMakeLists.txt`，构建/打包前需恢复 `ai_xiaozhi/CMakeLists.txt`。
-2. **`sdkconfig` 被忽略**：`ai_xiaozhi/.gitignore` 忽略 `sdkconfig`，当前工作区存在 IDF 5.3.4 配置；新克隆后需生成或恢复。
-3. **模型描述**：历史 README 曾写“DeepSeek 大模型”，源码中未出现 DeepSeek 字样；实际模型由小智后端配置。
-4. **推流表述**：源码实现为设备提供 HTTP MJPEG 服务、上位机主动拉取，并非设备主动 push。
-5. **功放型号**：历史 README 写 NS4150B，源码只体现 PA 控制脚 GPIO7，未找到型号证据。
-6. **默认关闭项**：SD 写速自检默认为 0；门铃事件 CSV 日志默认为 0；监控模式下语音唤醒默认不被门控。
-7. **文档缺口**：源码注释引用 `main/doc/OTA.md`、`Doc/整体规划.md`、`SCH_原理图.pdf`，但当前仓库未包含这些文件，`main/doc/` 还被 `.gitignore` 忽略。
-8. **开机图**：`main/image.jpg` 存在，但 `main/CMakeLists.txt` 与 `xiaozhi_lcd.c` 注释称开机图已删除；描述开机画面前需先澄清。
-9. **机器相关配置**：Android `local.properties` 中的 SDK 路径需按本机修改。
-10. **原始内容保留**：下文原样保留旧 README 的功能说明与截图，便于历史追溯。
-
----
-
 ## 原始功能说明与截图（按原 README 保留）
 
 AI语音聊天，视频监控项目
 
-下机位主要功能
-
-  1. 主控芯片选型：`ESP32-S3FN8`
-   1. Xtensa® 32 位 LX7 **双核**处理器, 时钟频率：最高 240 MHz
-   2. 384 KB ROM：用于程序启动和内核功能调用
-   3. 512 KB 片上 SRAM：用于数据和指令存储，时钟频率可配置，最大 240 MH
-   4. 8MB片内Flash(用于烧写程序)
-   5. 45 个可编程 GPIO
-   6.  2 个 SPI 接口用于连接 flash 和 RAM
-   7. 2 个通用 SPI 接口
-   8.  LCD 接口
-   9.  DVP 8 位 + 16 位摄像头接口
-   10.  3 个 UART 接口
-   11. 2 个 I2C 接口
-   12.  2 个 I2S 接口
-   13. RMT (TX/RX)
-   14. 4个54 位通用定时器 , 1个52位系统定时器和 3个看门狗定时器
 
   <img width="2035" height="1279" alt="6765e22489e9a040207c45bebacf4d72" src="https://github.com/user-attachments/assets/c57566ca-cc13-4a10-999d-7afb91f0c81a" />
   
