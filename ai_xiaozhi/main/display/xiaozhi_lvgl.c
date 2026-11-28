@@ -21,8 +21,9 @@ extern esp_lcd_panel_handle_t panel_handle;
 extern esp_lcd_panel_io_handle_t io_handle;
 
 extern const lv_font_t font_puhui_14_1;
-/* LVGL 内置字体（sdkconfig 中启用）：montserrat_14 含 LV_SYMBOL_WIFI 图标，
- * montserrat_12 用作时间标签的“小字号”（只有数字/符号，无需中文字形） */
+/* LVGL 内置字体（sdkconfig 中启用）：
+ *   montserrat_14 —— 标题栏 LV_SYMBOL_WIFI 图标；
+ *   montserrat_12 —— 底部推流地址条（纯 ASCII，"URL: <地址>"，比正文小一号）。 */
 extern const lv_font_t lv_font_montserrat_14;
 extern const lv_font_t lv_font_montserrat_12;
 
@@ -483,8 +484,9 @@ void xiaozhi_lvgl_show_init(void)
 
     // ! 标题栏右侧的北京时间（由 xiaozhi_time 每秒刷新，未授时显示 "--"）
     datetime_label = lv_label_create(title_container);
-    // 时间用更小的 12px 字体（纯数字/符号，不需要中文字形），给标题留出空间
-    lv_obj_set_style_text_font(datetime_label, &lv_font_montserrat_12, 0);
+    /* 与全站统一用 14px puhui：省掉整支 12px 字库（约 12.7KB），
+     * 19 个字符 × 14px 仍能放进 320px 标题条，不会撞到左侧标题 */
+    lv_obj_set_style_text_font(datetime_label, &font_puhui_14_1, 0);
     lv_label_set_text(datetime_label, "--");
     // 排在 WiFi 图标左侧，两者之间留 XIAOZHI_LVGL_TITLE_PAD 的间隔
     lv_obj_align(datetime_label, LV_ALIGN_RIGHT_MID,
@@ -876,8 +878,9 @@ static void xiaozhi_lvgl_url_create(void)
     lv_obj_align(s_url_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
 
     s_url_label = lv_label_create(s_url_bar);
-    /* puhui_14_1 同时含 ASCII 与中文字形，地址与提示文案都能显示 */
-    lv_obj_set_style_text_font(s_url_label, &font_puhui_14_1, 0);
+    /* 地址条用 12px 小字（纯 ASCII，见 xiaozhi_lvgl_url_refresh_text）：
+     * 比正文 14px 小一号，20px 高的条里不显拥挤，长地址更多字符可见 */
+    lv_obj_set_style_text_font(s_url_label, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(s_url_label, lv_color_hex(XIAOZHI_LVGL_URL_BAR_FG), 0);
     lv_obj_set_width(s_url_label, LCD_H_RES - 12);
     /* 左对齐：地址从左往右铺，长 URL 也不会溢出屏幕 */
@@ -897,9 +900,10 @@ static void xiaozhi_lvgl_url_refresh_text(void)
         return;
     }
     const char *url = xiaozhi_http_url();
-    /* 手工拼接（url 长度编译期未知，避免 -Wformat-truncation 报错） */
-    static const char prefix[] = "上位机连接：";
-    const char *tail = (url != NULL && url[0] != '\0') ? url : "等待 WiFi 获取 IP";
+    /* 手工拼接（url 长度编译期未知，避免 -Wformat-truncation 报错）；
+     * 前缀用短 ASCII "URL: "，把宽度留给地址本身（320px 一行） */
+    static const char prefix[] = "URL: ";
+    const char *tail = (url != NULL && url[0] != '\0') ? url : "waiting for WiFi IP";
     char text[96];
     size_t n = sizeof(prefix) - 1;
     memcpy(text, prefix, n);

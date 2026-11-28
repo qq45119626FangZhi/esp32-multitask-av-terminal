@@ -572,3 +572,209 @@ menuconfig 路径：`Component config → Log output`。
 ### 13.6 待回归
 
 voice 唤醒/VAD/打断、监控预览/录像/推流、门铃、网页与 App、BLE 配网二维码（`lv_qrcode` 仍启用）、OTA 上传与回滚。
+
+---
+
+## 14. A 组（低风险项）执行结果（2026-11-28）
+
+### 14.1 结果
+
+| | A 组前 | A 组后 | 差值 |
+|---|---:|---:|---:|
+| app bin（文件） | 3,623,440 | **3,507,360** | **-116,080 B（-113.4 KiB，-3.20%）** |
+| 镜像大小（`idf_size` 报告） | 3,623,328 | 3,507,236 | -116,092 |
+| OTA 槽剩余（3,997,696） | 374,256 | **490,336**（约 478.8 KiB） | +116,080 |
+| `.text` | 2,493,718 | 2,470,318 | -23,400 |
+| `.rodata` | 963,568 | 877,976 | **-85,592** |
+| DIRAM | 257,487 | 249,835 | -7,652（.data -2,540 / .bss -552 / .text -4,560） |
+
+**累计（相对最初 3,798,256）**：-290,896 B（-284.1 KiB，-7.66%），OTA 剩余从 199,440 提到 490,336。
+
+### 14.2 归因（组件级）
+
+| 组件 | A 组前 | A 组后 | 差值 | 归因 |
+|---|---:|---:|---:|---|
+| `libfreertos.a` | 67,392 | 19,457 | **-47,935** | `configASSERT` 断言表达式字符串（改 SILENT 后整段消失，原 `port.c` 里 47.6KB rodata） |
+| `libefuse.a`（rodata 归属池） | 170,086 | 115,641 | **-54,445** | mbedTLS 错误字符串 + 断言字符串 + 汇总 rodata 的实际减少 |
+| `libbt.a` | 75,809 | 65,127 | -10,682 | NimBLE 关闭 CENTRAL/OBSERVER/GATT_CLIENT |
+| `liblwip.a` | 90,848 | 81,501 | -9,347 | 部分为 rodata 归属漂移，部分为错误名表相关 |
+| `libhal.a` | 30,012 | 23,960 | -6,052 | 断言宏（HAL_ASSERT）字符串 |
+| `libesp_common.a` | 1,899 | 82 | -1,817 | 关闭 `esp_err_to_name` 名称表 |
+| `libwifi_provisioning.a` | 19,924 | 18,146 | -1,778 | BLE 角色裁剪连带 |
+| `libheap.a` / `libesp_ringbuf.a` | 10,110 / 3,803 | 8,735 / 2,704 | -1,375 / -1,099 | 断言字符串 |
+
+结论：**断言 SILENT 是 A 组最大收益项（约 -54KB，FreeRTOS + HAL）**，mbedTLS 错误字符串次之；我原先估的 -45~-70KB 偏低，实际 -116KB。
+
+### 14.3 改动清单
+
+| # | 配置项 | 变更 |
+|---|---|---|
+| A1 | `CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE` → `..._SILENT`；`CONFIG_COMPILER_OPTIMIZATION_ASSERTION_LEVEL` 2→1 | 断言仍 abort，但不打印表达式 |
+| A2 | `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` 3→1 | 配网只需 1 条连接 |
+| A3 | `CONFIG_BT_NIMBLE_ROLE_CENTRAL/OBSERVER`、`CONFIG_BT_NIMBLE_GATT_CLIENT` y→n | 保留 PERIPHERAL/BROADCASTER/GATT_SERVER |
+| A4 | `CONFIG_MBEDTLS_ERROR_STRINGS` y→n | TLS 错误日志显示数字码 |
+| A5 | `CONFIG_ESP_ERR_TO_NAME_LOOKUP` y→n | `esp_err_to_name()` 输出数字 |
+| A6 | `CONFIG_LOG_COLORS` y→n | 串口日志无 ANSI 颜色 |
+| A7 | `CONFIG_LV_LABEL_TEXT_SELECTION` y→n | 未使用 |
+
+### 14.4 副作用（已确认可接受）
+
+- TLS 错误不再是文本（如 `-0x7280`），排障需查 mbedtls 错误码表。
+- 断言触发时只 abort，不打印文件/行号/表达式。
+- BLE 不能再做 central 扫描 / observer / GATT client（配网不需要）。
+- 编译已验证通过，`sdkconfig` 中 A 组各项在 reconfigure 后仍保持关闭（未被 Kconfig select 回填）。
+
+---
+
+## 15. B 组（证书 / WPA3 / nano / 字体统一）执行结果（2026-11-28）
+
+### 15.1 结果
+
+| | A 组后 | B 组后（最终） | 差值 |
+|---|---:|---:|---:|
+| app bin | 3,507,360 | **3,369,488** | **-137,872 B（-134.6 KiB，-3.93%）** |
+| 镜像大小（`idf_size`） | 3,507,236 | 3,369,460 | -137,776 |
+| OTA 槽剩余（3,997,696） | 490,336 | **628,208**（约 613.5 KiB） | +137,872 |
+| `.text` | 2,470,318 | 2,388,242 | -82,076 |
+| `.rodata` | 877,976 | 822,208 | -55,768 |
+| DIRAM | 249,835 | 249,627 | -208 |
+
+**累计（相对最初 3,798,256）**：-428,768 B（-418.7 KiB，**-11.29%**），OTA 剩余从 199,440 提升到 628,208（约 613.5 KiB），已超过“推荐 500KB”目标。
+
+### 15.2 归因（实测）
+
+| 项 | 前 | 后 | 差值 | 说明 |
+|---|---:|---:|---:|---|
+| newlib nano format | `libc.a` 101,487 | `libc_nano.a` 40,863 | **-60,624** | 去掉完整 printf 浮点/长整型格式化代码；7 处 `%f` 已改整数定点 |
+| 证书 bundle 常用子集 | `x509_crt_bundle.S.obj` 67,810 | 17,249 | **-50,561** | `MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN`，证书校验保留 |
+| 关闭 WPA3 SAE/OWE | `libwpa_supplicant.a` 56,961 | 31,382 | **-25,579** | 只影响 WPA3-only AP |
+| 恢复 12px 字库（地址条） | — | `lv_font_montserrat_12` 12,760 | **+12,760** | 监控模式底部地址条用 12px 小字 |
+| 其余零散/归属漂移 | — | — | 约 -13,868 | `esp-dl` -8、`net80211` -535、`mbedcrypto` -231、`lvgl` -180 等 |
+
+### 15.3 改动清单
+
+配置（`sdkconfig`）：
+
+1. `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL` → `..._DEFAULT_CMN`（常用 CA 子集，约 99% 覆盖，仍校验证书）。
+2. `CONFIG_ESP_WIFI_ENABLE_WPA3_SAE/OWE_STA` 与 `CONFIG_ESP32_WIFI_ENABLE_WPA3_SAE/OWE_STA` 全部 n。
+3. `CONFIG_NEWLIB_NANO_FORMAT=y`。
+4. `CONFIG_LV_FONT_MONTSERRAT_12` 保持 y（地址条需要）。
+
+代码：
+
+1. `xiaozhi_http.c`（4 处）、`xiaozhi_recorder.c`（2 处）、`xiaozhi_sdcard.c`（1 处）：`%f/%.1f/%.2f` 全部改整数定点（`x.y` 拼接），JSON 里 `"fps":%u.%u` 仍是合法数字。
+2. `xiaozhi_lvgl.c`：标题栏时间 12px → 14px（`font_puhui_14_1`）；底部地址条 14px → **12px**（`lv_font_montserrat_12`），文案前缀 `上位机连接：` → `URL: `、兜底改 `waiting for WiFi IP`（纯 ASCII）。
+
+### 15.4 LTO 实测失败，已回退（开关保留）
+
+| 尝试 | 参数 | 结果 |
+|---|---|---|
+| 1 | `cu_gcc_lto_set()`（`-flto=auto -flto-partition=max`） | `make.exe: *** couldn't commit memory for cygwin heap, Win32 error 0` → `lto-wrapper failed` |
+| 2 | 自写 `-flto=1 -flto-partition=one` | 编译端是 IR、链接端 IDF `LINK_OPTIONS` 仍是 `-fno-lto` → `plugin needed to handle lto object` → `undefined reference to app_main` |
+
+结论：Windows + IDF 5.3.4 + EIDE 内置工具链下 LTO 不可用，`CONFIG_CU_GCC_LTO_ENABLE` **保持关闭**。开关与失败原因已写进根 `CMakeLists.txt` 注释，将来换 Linux 工具链可再评估（估算收益仅 3%~8%，且本工程大头是字体/esp-dl 只读数据，收益有限）。
+
+### 15.5 副作用
+
+- 只能连 WPA2 或 WPA2/WPA3 混合网络，**WPA3-only 路由会连不上**。
+- 证书只保留常用根 CA 子集，若小智服务器换成冷门 CA，需要把 CA 补进 bundle（或回退到 `DEFAULT_FULL`，+50KB）。
+- 日志中 `%f` 相关输出改为 `x.y` 整数拼接，数值精度保持 1~2 位小数。
+
+---
+
+## 16. 优化总记录（已烧录验收，2026-11-28）
+
+> 状态：**用户已实测烧录成功、功能正常**（语音、监控等）。以下是全部已完成项的汇总。
+
+### 16.1 总体结果
+
+| 阶段 | bin 大小 | 本阶段减少 | 累计减少 | OTA 槽剩余（3,997,696） |
+|---|---:|---:|---:|---:|
+| 优化前 | 3,798,256 | — | — | 199,440（195 KiB） |
+| 阶段 1+2（日志/LVGL/摄像头/死依赖） | 3,623,440 | -174,816 | -174,816（-4.60%） | 374,256 |
+| A 组（断言/mbedTLS/NimBLE 等低风险项） | 3,507,360 | -116,080 | -290,896（-7.66%） | 490,336 |
+| **B 组（证书/WPA3/nano/字体）** | **3,369,488** | **-137,872** | **-428,768（-11.29%）** | **628,208（613.5 KiB）** |
+
+分段占用变化：
+
+| 段 | 优化前 | 最终 | 变化 |
+|---|---:|---:|---:|
+| `.text` | 2,615,090 | 2,388,242 | -226,848 |
+| `.rodata` | 1,008,000 | 822,208 | -185,792 |
+| DIRAM | 266,503 | 249,627 | -16,876 |
+| IRAM | 16,383 | 16,383 | 0 |
+
+已超过“推荐 ≤ 3.30 MiB / 剩余 ≥ 500KB”目标（当前 3.21 MiB，剩余 613.5 KiB）。
+
+### 16.2 每项优化的实测收益（按收益排序）
+
+| # | 优化项 | 实测收益 | 所属阶段 | 风险等级 |
+|---|---|---:|---|---|
+| 1 | LVGL 只留 `label/image/bar/qrcode`，关 27 个 widget + simple/mono 主题 + examples/demos | **-65,381** | 1+2 | 低（已回归） |
+| 2 | newlib nano format（并把 7 处 `%f` 改整数定点） | **-60,624** | B | 低 |
+| 3 | 断言 ENABLE→SILENT（FreeRTOS -47,935 + HAL -6,052 的断言表达式字符串） | **约 -54,000** | A | 中（断言不再打印表达式） |
+| 4 | 摄像头 16 个 sensor 只留 OV2640 | **-53,236** | 1+2 | 低 |
+| 5 | 证书 bundle 改官方“常用 CA 子集”（FULL→CMN） | **-50,561** | B | 中（冷门 CA 需补） |
+| 6 | mbedTLS 关闭错误字符串表 `MBEDTLS_ERROR_STRINGS` | **约 -40,000**（含在 rodata 汇总里） | A | 低（日志变数字码） |
+| 7 | 日志级别 INFO→WARN（编译期删 `ESP_LOGI` 中文字符串） | **-44,432** | 1+2 | 中（现场排障少 INFO） |
+| 8 | 关闭 WPA3 SAE / OWE | **-25,579** | B | 中（WPA3-only 连不上） |
+| 9 | NimBLE 关 CENTRAL/OBSERVER/GATT_CLIENT、连接数 3→1 | **-10,682** | A | 低 |
+| 10 | 删除未使用的 `espressif/qrcode` 依赖 | 约 -2,000 | 1+2 | 无 |
+| 11 | 关闭 `esp_err_to_name` 名称表 | **-1,817** | A | 低 |
+| 12 | 关闭 `LOG_COLORS` / `LV_LABEL_TEXT_SELECTION` / 清理死 extern | 约 -1,000 | A | 无 |
+| — | 恢复 12px 字库（监控模式地址条） | **+12,760** | B | 属于 UI 需求，非优化 |
+| — | 其余零散与 rodata 归属漂移 | 约 -13,868 | B | — |
+
+说明：`idf_size.py --archives` 会把大量 `.rodata` 归到 `libefuse.a` / `libesp_app_format.a`（同一批数据在不同构建里“换主人”），所以单组件 rodata 数字只作参考，**以全局 `.text/.rodata` 和 bin 为准**。
+
+### 16.3 明确的“无收益”项（已验证，勿重复投入）
+
+| 项 | 结论 |
+|---|---|
+| 字体 16/20 号裁剪 | ELF 里根本不存在，链接器已 GC，**0 收益** |
+| `esp_audio_codec` 关 AAC/MP3/G711/AMR/FLAC/SBC | 只有 Opus 被链接，**0 收益**（只省编译时间） |
+| SPIFFS / mDNS / HTTPS-OTA / coredump | 未进 bin，**0 收益** |
+| Bootloader 日志级别 | 不在 app bin 内 |
+| 分区表调整 | 8MB 下 A/B 已到顶，属产品决策 |
+
+---
+
+## 17. 未完成的优化（清单与建议）
+
+### 17.1 建议做（收益明确、风险可控）
+
+| # | 优化项 | 预计收益 | 代价 / 风险 | 建议 |
+|---|---|---:|---|---|
+| N1 | 证书 bundle 再精简到只留小智所需 1~3 个根 CA（`DEFAULT_NONE` + 自定义 bundle） | **-10~12KB**（17,249 → 约 5~7KB） | 服务器换 CA 立刻连不上，需固定更新策略；要有回归手段 | 可选 |
+| N2 | 关闭 `LV_USE_FONT_PLACEHOLDER` / `LV_USE_OBSERVER` / `LV_USE_CHECK_ARG`，精简 default 主题 | -5~10KB | 缺字时不再显示占位框；需页面回归 | 推荐 |
+| N3 | BLE：`BT_NIMBLE_50_FEATURE_SUPPORT`、`SM_SC`、`MAX_BONDS` 进一步收缩 | -5~10KB | 配网流程需重新回归 | 推荐 |
+| N4 | mbedTLS：关闭 `MBEDTLS_FS_IO`、未用 ECP 曲线（BP384/512，**保留 X25519**） | -5~10KB | 服务器若用非常规曲线会握手失败 | 可选 |
+| N5 | FreeRTOS / VFS / 日志：关闭未用特性、`PANIC_PRINT_REBOOT`→silent、第二控制台 | -3~8KB | 排障信息减少 | 可选 |
+
+### 17.2 收益大但需产品或硬件决策
+
+| # | 优化项 | 预计收益 | 代价 |
+|---|---|---:|---|
+| N6 | Emoji 字体 64px → 32px | **-190~200KB** | 表情变小变糊（服务端下发 Emoji 仍可用） |
+| N7 | 中文主字体 14px → 12px（或子集化） | -80~150KB | 12px 偏小；子集化会缺字（AI 回复动态文本，不建议） |
+| N8 | 去掉 BLE，改 SoftAP 配网 | **约 -160KB** | 配网方式、App/网页流程全部重做 |
+| N9 | 换轻量唤醒模型 / 裁剪 esp-dl（当前 795KB，占 bin 24%） | -200KB+ | 需改第三方组件或换模型，风险最高 |
+
+### 17.3 已评估但当前不可用
+
+| # | 项 | 结论 |
+|---|---|---|
+| N10 | LTO（`CONFIG_CU_GCC_LTO_ENABLE`） | Windows + IDF 5.3.4 下两次失败：① `cu_gcc_lto_set` 用 `-flto=auto/-flto-partition=max`，lto-wrapper 经 msys make 报 `couldn't commit memory for cygwin heap`；② 改 `-flto=1 -flto-partition=one` 后链接端仍是 `-fno-lto`，报 `plugin needed to handle lto object` → `undefined reference to app_main`。开关与原因已写入根 `CMakeLists.txt`，换 Linux 工具链可再评估（估 3%~8%，本工程大头是字体/esp-dl 数据与汇编，实际收益有限） |
+| N11 | `CONFIG_LWIP_IPV6=n` | -15~25KB，但用户明确要求保留 IPv6，**不做** |
+
+### 17.4 建议的下一步顺序
+
+```
+N2 (LVGL 细项) → N3 (BLE 细项) → N5 (系统细项)   ≈ 累计 -13~28KB
+   ↓
+N1 (证书再精简) / N4 (mbedTLS 曲线)             ≈ 累计再 -15~22KB
+   ↓
+N6 (Emoji 32px)  ← 收益最大，但需要你确认 UI 可以接受
+```
+
+按 N2/N3/N5 做完，预计 bin 约 3.34~3.36 MiB，OTA 剩余约 640~660KB；若再加 N6，可到约 3.15 MiB、剩余约 850KB。

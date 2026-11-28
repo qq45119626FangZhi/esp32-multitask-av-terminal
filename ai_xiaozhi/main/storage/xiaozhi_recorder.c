@@ -747,8 +747,10 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
         int64_t win_us = now - s_win_start_us;
         if (win_us >= 3000000) {
             s_fps = (float)s_win_frames * 1000000.0f / (float)win_us;
-            ESP_LOGI(TAG, "%.1f fps, session %u files / %llu KB / drop %u", s_fps, (unsigned)s_session_files,
-                     (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped);
+            /* 定点整数代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
+            unsigned fps10 = (unsigned)(s_fps * 10.0f + 0.5f);
+            ESP_LOGI(TAG, "%u.%u fps, session %u files / %llu KB / drop %u", fps10 / 10U, fps10 % 10U,
+                     (unsigned)s_session_files, (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped);
             s_win_start_us = now;
             s_win_frames = 0;
         }
@@ -1136,8 +1138,11 @@ void xiaozhi_recorder_stop(void)
 
     rec_release_resources();
 
-    ESP_LOGI(TAG, "record stop: %u files, %llu KB, %u dropped, last fps %.1f", (unsigned)s_session_files,
-             (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped, s_fps);
+    /* 定点整数代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
+    unsigned last_fps10 = (unsigned)(s_fps * 10.0f + 0.5f);
+    ESP_LOGI(TAG, "record stop: %u files, %llu KB, %u dropped, last fps %u.%u", (unsigned)s_session_files,
+             (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped, last_fps10 / 10U,
+             last_fps10 % 10U);
     s_state = XIAOZHI_REC_STATE_IDLE;
     s_session_files = 0;
     s_session_bytes = 0;

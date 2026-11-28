@@ -73,7 +73,7 @@ void xiaozhi_lvgl_set_text(char *text);
 /* 修改emoji的方法 */
 void xiaozhi_lvgl_set_emoji(char *emoji_name);
 
-/* 底部推流地址条（形如 "上位机连接：http://10.41.181.139/"）：
+/* 底部推流地址条（形如 "URL: http://10.41.181.139/"，12px 纯 ASCII 文案）：
  * SW3 单击调用本函数在“显示 / 隐藏”之间切换；显示时固定占屏幕最下一行
  * （宽 320、高 20），并置顶到标题/文本/监控全屏画面之上（层级最高）。
  * 地址取自 xiaozhi_http_url()，每次显示时重新读取设备实际 IP（WiFi 重连换 IP 也能跟上）；

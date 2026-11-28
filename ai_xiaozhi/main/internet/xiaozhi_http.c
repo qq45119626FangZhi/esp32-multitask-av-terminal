@@ -229,10 +229,15 @@ static const char *http_mime_of(const char *name)
 
 static void http_size_str(uint64_t bytes, char *dst, size_t cap)
 {
+    /* 整数定点（x.y 格式）代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
     if (bytes >= 1024ULL * 1024) {
-        snprintf(dst, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+        uint64_t tenth = bytes * 10ULL / (1024ULL * 1024ULL);
+        snprintf(dst, cap, "%llu.%llu MB", (unsigned long long)(tenth / 10ULL),
+                 (unsigned long long)(tenth % 10ULL));
     } else if (bytes >= 1024ULL) {
-        snprintf(dst, cap, "%.1f KB", (double)bytes / 1024.0);
+        uint64_t tenth = bytes * 10ULL / 1024ULL;
+        snprintf(dst, cap, "%llu.%llu KB", (unsigned long long)(tenth / 10ULL),
+                 (unsigned long long)(tenth % 10ULL));
     } else {
         snprintf(dst, cap, "%u B", (unsigned)bytes);
     }
@@ -335,12 +340,14 @@ static esp_err_t index_handler(httpd_req_t *req)
         return err;
     }
 
+    /* 定点整数代替 %.1f（nano printf 不支持浮点） */
+    unsigned fps10 = (unsigned)(st.fps * 10.0f + 0.5f);
     err = http_chunk_printf(req, "<h3>AI 小智 · 局域网</h3>"
                                   "<div class=\"card\">模式 <b>%s</b> · 录像 <b>%s</b> · 文件 <b>%u</b>"
-                                  " · 帧率 <b>%.1f</b> · SD 剩余 <b>%llu MB</b></div>",
+                                  " · 帧率 <b>%u.%u</b> · SD 剩余 <b>%u MB</b></div>",
                              xiaozhi_appmode_name(xiaozhi_appmode_get()), xiaozhi_recorder_state_name(st.state),
-                             (unsigned)st.files, st.fps,
-                             (unsigned long long)(xiaozhi_sdcard_free_bytes_cached() / (1024ULL * 1024ULL)));
+                             (unsigned)st.files, fps10 / 10U, fps10 % 10U,
+                             (unsigned)(xiaozhi_sdcard_free_bytes_cached() / (1024ULL * 1024ULL)));
     if (err != ESP_OK) {
         return err;
     }
@@ -678,27 +685,57 @@ static esp_err_t download_handler(httpd_req_t *req)
 
 /* ---------------- 状态 JSON ---------------- */
 
+/* 状态 JSON 拼装缓冲：放在静态区，不占 httpd 任务栈。
+ * handler 只在 httpd 任务里串行执行，不会重入，所以静态缓冲是安全的。 */
+static char s_status_json[640];
+
+/* 逐段追加：每段最多 3 个变参，保证不会有变参走栈。
+ * 历史崩溃：单个 snprintf 带 15 个转换/18 个实参时，12 个实参走栈，
+ * 某个 %s 取到了从未写入的栈槽（0xa5a5a5a5，FreeRTOS 栈填充值），
+ * 在 memchr 里 LoadProhibited 反复重启。 */
+static size_t status_json_cat(size_t used, const char *fmt, ...)
+{
+    if (used >= sizeof(s_status_json) - 1) {
+        return used;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(s_status_json + used, sizeof(s_status_json) - used, fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return used;
+    }
+    size_t room = sizeof(s_status_json) - used - 1;
+    return used + ((size_t)n > room ? room : (size_t)n);
+}
+
 static esp_err_t status_handler(httpd_req_t *req)
 {
     xiaozhi_rec_status_t st;
     xiaozhi_recorder_get_status(&st);
 
+    /* fps 用整数定点拼成 "x.y"，既避开 nano printf 的 %f，也保持 JSON 数字格式 */
+    unsigned fps10 = (unsigned)(st.fps * 10.0f + 0.5f);
+    /* MB 用 32 位（SD 卡容量远小于 4 PB），避免 64 位实参走栈的对齐问题 */
+    unsigned free_mb = (unsigned)(xiaozhi_sdcard_free_bytes_cached() / (1024ULL * 1024ULL));
+
     /* ver/slot：固件版本与当前启动槽（App 首页与 OTA 页都会读） */
-    char buf[640];
-    snprintf(buf, sizeof(buf),
-             "{\"mode\":\"%s\",\"rec\":\"%s\",\"file\":\"%s\",\"frames\":%u,\"fps\":%.1f,\"dropped\":%u,"
-             "\"files\":%u,\"reason\":\"%s\",\"sd_ready\":%s,\"sd_free_mb\":%llu,\"stream\":%s,"
-             "\"ver\":\"%s\",\"slot\":\"%s\",\"ota\":\"%s\"}",
-             xiaozhi_appmode_name(xiaozhi_appmode_get()), xiaozhi_recorder_state_name(st.state), st.file,
-             (unsigned)st.frames, st.fps, (unsigned)st.dropped, (unsigned)st.files, st.reason,
-             xiaozhi_sdcard_ready() ? "true" : "false",
-             (unsigned long long)(xiaozhi_sdcard_free_bytes_cached() / (1024ULL * 1024ULL)),
-             s_stream_active ? "true" : "false", xiaozhi_ota_version(), xiaozhi_ota_slot(),
-             xiaozhi_ota_busy() ? "busy" : "idle");
+    size_t n = 0;
+    n = status_json_cat(n, "{\"mode\":\"%s\",\"rec\":\"%s\",\"file\":\"%s\",",
+                        xiaozhi_appmode_name(xiaozhi_appmode_get()),
+                        xiaozhi_recorder_state_name(st.state), st.file);
+    n = status_json_cat(n, "\"frames\":%u,\"fps\":%u.%u,", (unsigned)st.frames, fps10 / 10U, fps10 % 10U);
+    n = status_json_cat(n, "\"dropped\":%u,\"files\":%u,\"reason\":\"%s\",", (unsigned)st.dropped,
+                        (unsigned)st.files, st.reason);
+    n = status_json_cat(n, "\"sd_ready\":%s,\"sd_free_mb\":%u,",
+                        xiaozhi_sdcard_ready() ? "true" : "false", free_mb);
+    (void)status_json_cat(n, "\"stream\":%s,\"ver\":\"%s\",\"slot\":\"%s\",\"ota\":\"%s\"}",
+                          s_stream_active ? "true" : "false", xiaozhi_ota_version(), xiaozhi_ota_slot(),
+                          xiaozhi_ota_busy() ? "busy" : "idle");
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(req, buf);
+    return httpd_resp_sendstr(req, s_status_json);
 }
 
 /* ---------------- 模式切换 API（网页远程切模式，M6 验收用） ---------------- */
@@ -1215,8 +1252,11 @@ static void http_serve_stream(httpd_req_t *req)
     (void)httpd_resp_send_chunk(req, NULL, 0);
 
     int64_t dur_us = esp_timer_get_time() - t0;
-    ESP_LOGI(TAG, "stream stop: %u frames in %lld ms (%.1f fps)", (unsigned)sent, (long long)(dur_us / 1000),
-             (dur_us > 0) ? ((float)sent * 1000000.0f / (float)dur_us) : 0.0f);
+    /* 定点整数代替 %.1f（nano printf 不支持浮点） */
+    float fps = (dur_us > 0) ? ((float)sent * 1000000.0f / (float)dur_us) : 0.0f;
+    unsigned fps10 = (unsigned)(fps * 10.0f + 0.5f);
+    ESP_LOGI(TAG, "stream stop: %u frames in %lld ms (%u.%u fps)", (unsigned)sent, (long long)(dur_us / 1000),
+             fps10 / 10U, fps10 % 10U);
 }
 
 static void http_stream_task(void *arg)

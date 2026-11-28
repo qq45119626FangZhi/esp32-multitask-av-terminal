@@ -496,8 +496,11 @@ esp_err_t xiaozhi_sdcard_selftest(void)
             us = 1;
         }
         uint32_t kbps = (uint32_t)(((uint64_t)written * 1000ULL) / (uint64_t)us);
-        ESP_LOGI(TAG, "write test: %u KB in %lld ms => %u KB/s (%.2f MB/s)", (unsigned)(written / 1024),
-                 (long long)(us / 1000), (unsigned)kbps, (double)kbps / 1024.0);
+        /* 定点整数代替 %.2f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
+        uint32_t mbps_x100 = (uint32_t)(((uint64_t)kbps * 100ULL) / 1024ULL);
+        ESP_LOGI(TAG, "write test: %u KB in %lld ms => %u KB/s (%u.%02u MB/s)", (unsigned)(written / 1024),
+                 (long long)(us / 1000), (unsigned)kbps, (unsigned)(mbps_x100 / 100U),
+                 (unsigned)(mbps_x100 % 100U));
         if (kbps < 800) {
             ESP_LOGW(TAG, "write speed below 800 KB/s baseline, card may be slow or bus unstable");
         }
