@@ -16,7 +16,6 @@
 #include <wifi_provisioning/scheme_ble.h>
 #include <wifi_provisioning/manager.h>
 
-#include "qrcode.h"
 #include "xiaozhi_lvgl.h"
 
 void xiaozhi_wifi_init(void);

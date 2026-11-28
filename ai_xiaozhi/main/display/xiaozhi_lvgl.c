@@ -21,8 +21,6 @@ extern esp_lcd_panel_handle_t panel_handle;
 extern esp_lcd_panel_io_handle_t io_handle;
 
 extern const lv_font_t font_puhui_14_1;
-extern const lv_font_t font_puhui_16_4;
-extern const lv_font_t font_puhui_20_4;
 /* LVGL 内置字体（sdkconfig 中启用）：montserrat_14 含 LV_SYMBOL_WIFI 图标，
  * montserrat_12 用作时间标签的“小字号”（只有数字/符号，无需中文字形） */
 extern const lv_font_t lv_font_montserrat_14;

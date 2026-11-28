@@ -99,13 +99,33 @@ idf.py size-files
 
 ### 3.3 记录表
 
-| 指标 | 优化前 | 阶段 1 后 | 阶段 2 后 | 阶段 3 后 |
+| 指标 | 优化前 | 阶段 1 后 | 阶段 2 后（实测 2026-11-28） | 阶段 3 后 |
 |---|---:|---:|---:|---:|
-| app bin 字节 |  |  |  |  |
-| 剩余 OTA 空间 | 199,440 |  |  |  |
-| Flash 占用 |  |  |  |  |
-| IRAM 占用 |  |  |  |  |
-| DRAM 占用 |  |  |  |  |
+| app bin 字节 | 3,798,256 | 与阶段 2 合并编译（3,623,440） | **3,623,440**（-174,816，-4.60%） |  |
+| 剩余 OTA 空间 | 199,440 | 同上 | **374,256**（+174,816，约 365 KiB） |  |
+| Flash 占用 | 3,623,346（.text 2,615,090 + .rodata 1,008,000） | 同上 | **3,457,542**（.text 2,493,718 + .rodata 963,568，-165,804） |  |
+| IRAM 占用 | 16,383 / 16,384（已满） | 同上 | 16,383 / 16,384（不变） |  |
+| DRAM 占用 | DIRAM 266,503 / 341,760（77.98%） | 同上 | **DIRAM 257,487 / 341,760（75.34%，-9,016）** |  |
+
+### 3.5 实测组件体积 Top（`idf_size.py --archives`，优化前）
+
+| 组件 | 合计字节 | 说明 |
+|---|---:|---|
+| `libespressif__esp-dl.a` | 805,887 | esp-sr 依赖，`dl_module_creator` 197KB + TIE728 卷积汇编约 470KB |
+| `lib78__xiaozhi-fonts.a` | 530,965 | `font_puhui_14_1` 272KB + `font_emoji_64` 21×12.3KB≈259KB |
+| `liblvgl__lvgl.a` | 361,064 | 其中 .bss 66KB 是 RAM，Flash 约 295KB |
+| `libespressif__esp_audio_codec.a` | 172,302 | 仅 Opus 编解码被链接 |
+| `libdl_lib.a` | 180,149 | esp-sr 前端/FFT |
+| `libbtdm_app.a` + `libbt.a` | 162,472 | Bluedroid + BTDM 控制器 |
+| `libmbedtls.a`×2 + `libmbedx509.a` + `x509_crt_bundle.S` | 171,498 | 其中证书 bundle 67,810 |
+| `libespressif__esp32-camera.a` | 69,640 | 优化前 16 个 sensor 驱动全开 |
+
+结论（实测）：
+
+- `.text` 与 `.rodata` 各约一半；省体积的关键是**字符串（日志）**和**未用组件代码**。
+- `font_puhui_16_4` / `font_puhui_20_4` 在 ELF 中不存在，说明链接器已 GC，**字体字号裁剪没有收益**（只需清理死引用）。
+- `audio_codec` 中 AAC/MP3/G711/AMR/FLAC/SBC 等未链接，只有 Opus，**codec 开关对 bin 无收益**（只影响编译时间）。
+- 真正有余量的是：日志字符串、LVGL 未用控件、摄像头未用 sensor、qrcode 死依赖。
 
 ### 3.4 验收
 
@@ -491,3 +511,64 @@ menuconfig 路径：`Component config → Log output`。
 > 最后才评估 TLS bundle 和 NimBLE。
 
 按这个顺序，目标先做到 **剩余 ≥ 300KB**，再争取 **≥ 500KB**，同时保持语音、监控、门铃、网页/App、OTA 的现有功能和逻辑不变。
+
+---
+
+## 13. 已执行记录（2026-11-28，阶段 1 + 阶段 2 合并实施）
+
+### 13.1 结果
+
+| | 优化前 | 优化后 | 差值 |
+|---|---:|---:|---:|
+| app bin | 3,798,256 | 3,623,440 | **-174,816 B（-170.7 KiB，-4.60%）** |
+| 剩余 OTA 槽（3,997,696） | 199,440 | 374,256 | **+174,816 B**（约 365 KiB，已过 300KB 安全线） |
+| `.text` | 2,615,090 | 2,493,718 | -121,372 |
+| `.rodata` | 1,008,000 | 963,568 | -44,432 |
+| DIRAM `.data` | 41,752 | 32,944 | -8,808 |
+| DIRAM 合计 | 266,503 | 257,487 | -9,016 |
+
+### 13.2 各组件实际收益
+
+| 组件 | 优化前 | 优化后 | 差值 | 归因 |
+|---|---:|---:|---:|---|
+| `liblvgl__lvgl.a` | 361,064 | 295,683 | **-65,381** | 关闭 27 个未用 widget + simple/mono 主题 + examples/demos（其中 Flash .text 261,699→199,310） |
+| `libespressif__esp32-camera.a` | 69,640 | 16,404 | **-53,236** | 16 个 sensor 驱动只留 OV2640（Flash .text 49,680→11,671） |
+| `libespressif__esp-dl.a` | 805,887 | 797,293 | -8,594 | 日志级别下降带来的连带裁剪 |
+| `.rodata` 全局 | 1,008,000 | 963,568 | -44,432 | `CONFIG_LOG_MAXIMUM_LEVEL=2` 编译期删掉全部 `ESP_LOGI` 字符串（大部分是本工程的中文日志） |
+| `lib78__xiaozhi-fonts.a` | 530,965 | 530,965 | 0 | 只清理死 extern，字号裁剪无收益（已被 GC） |
+| `libesp_audio_codec.a` | 172,302 | 172,314 | +12（噪声） | 只有 Opus 被链接，codec 开关无收益 |
+| `espressif/qrcode` 依赖 | 已移除 | — | 少量 | 仅一处注释调用，删除依赖与 `qrcode.h` 引用 |
+
+### 13.3 代码与配置改动清单
+
+配置（`sdkconfig`，备份在 `sdkconfig.before_binsize`）：
+
+1. 日志：`CONFIG_LOG_DEFAULT_LEVEL=2`、`CONFIG_LOG_MAXIMUM_LEVEL=2`（WARN；`ESP_LOGE/ESP_LOGW` 保留）。
+2. 摄像头：只保留 `CONFIG_OV2640_SUPPORT=y`，关闭 OV7670/OV7725/NT99141/OV3660/OV3640/OV5640/GC2145/GC032A/GC0308/BF3005/BF20A6/SC030IOT/HM1055/HM0360/MEGA_CCM。
+3. LVGL 保留：`LABEL/IMAGE/BAR/QRCODE/CANVAS`（canvas 由 qrcode 依赖）+ `FLEX/GRID`；关闭：ANIMIMG、ARC、ARCLABEL、BUTTON、BUTTONMATRIX、CALENDAR（含 header 配置）、CHART、CHECKBOX、DROPDOWN、IMAGEBUTTON、KEYBOARD、LED、LINE、LIST、MENU、MSGBOX、ROLLER、SCALE、SLIDER、SPAN、SPINBOX、SPINNER、SWITCH、TEXTAREA、TABLE、TABVIEW、TILEVIEW、WIN。
+4. 主题：关闭 `LV_USE_THEME_SIMPLE`、`LV_USE_THEME_MONO`，只留 default。
+5. 编译：关闭 `LV_BUILD_EXAMPLES`、`LV_BUILD_DEMOS`（examples 会引用被裁掉的 slider/button，导致 `-Werror` 编译失败）。
+
+代码：
+
+1. `main/idf_component.yml`：删除 `espressif/qrcode: ^0.2.0`。
+2. `main/internet/xiaozhi_wifi.h`：删除 `#include "qrcode.h"`。
+3. `main/internet/xiaozhi_wifi.c`：删除指向 `esp_qrcode_*` 的注释代码。
+4. `main/display/xiaozhi_lvgl.c`：删除 `font_puhui_16_4`、`font_puhui_20_4` 死 extern。
+
+### 13.4 踩坑记录
+
+- **`LV_USE_IMGFONT` 不能关**：`font_emoji_32/64_init()` 用 `lv_imgfont_create()`，关掉后 `-Werror=implicit-function-declaration` 直接编译失败。Emoji 字体依赖链 = `font_emoji_64` → `lv_imgfont` → `LV_USE_IMGFONT`。
+- **`LV_BUILD_EXAMPLES` 必须关**：examples 里的 `lv_example_anim_timeline_1.c` 依赖 slider/button，widget 裁剪后必然报错。
+- **`.rodata` 的组件归属不可信**：`idf_size.py --archives` 会把大量 rodata 归到 `esp_app_format.a` / `libefuse.a`（同一份数据在两次统计里换了主人），所以只看全局 `.rodata` 总量和 `--files` 明细，不要相信单组件 rodata 排名。
+
+### 13.5 未做 / 不建议做（当前收益为零或风险高）
+
+- 字体字号裁剪（16/20 号）：已被链接器 GC，零收益。
+- `esp_audio_codec` 关闭 AAC/MP3/G711 等：未链接，零收益，只影响编译时间。
+- `esp-dl`（797KB，占 bin 21%）：esp-sr 强依赖，暂不动。
+- 证书 bundle（67.8KB）、NimBLE 替换 BLE（约 160KB）：属阶段 3，需单独评审 + 完整配网回归。
+
+### 13.6 待回归
+
+voice 唤醒/VAD/打断、监控预览/录像/推流、门铃、网页与 App、BLE 配网二维码（`lv_qrcode` 仍启用）、OTA 上传与回滚。

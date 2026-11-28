@@ -304,9 +304,6 @@ static void wifi_prov_print_qr(const char *name, const char *username, const cha
   }
 
   ESP_LOGI(TAG, "Scan this QR code from the provisioning application for Provisioning.");
-  // ! 显示二维码至控制台
-  // esp_qrcode_config_t cfg = ESP_QRCODE_CONFIG_DEFAULT();
-  // esp_qrcode_generate(&cfg, payload);
   // ! 提示用户扫码配网
   xiaozhi_lvgl_set_title("请扫码配网");
   // ! 显示二维码至LCD屏幕
