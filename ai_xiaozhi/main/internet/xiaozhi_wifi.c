@@ -1,5 +1,7 @@
 #include "xiaozhi_wifi.h"
 
+#include "esp_wifi.h"
+
 void xiaozhi_wifi_nvs_init(void);
 static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data);
 static void get_device_service_name(char *service_name, size_t max);
@@ -158,6 +160,20 @@ void xiaozhi_wifi_init(void)
   // ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
   // 启动wifi
   ESP_ERROR_CHECK(esp_wifi_start());
+
+  /* 局域网大流量传输（HTTP 下载/上传、上位机 TCP 通道）必须关掉 WiFi 省电：
+   * 默认 WIFI_PS_MIN_MODEM 会让空口按 DTIM 周期休眠，TCP 窗口频繁"停等"，
+   * 实测上下行吞吐会被压到 1/3 以下且抖动明显。本机常电供电，代价可接受。
+   * 失败不影响连接，只影响吞吐，所以按告警处理。 */
+  esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+  if (ps_err != ESP_OK)
+  {
+    ESP_LOGW(TAG, "esp_wifi_set_ps(NONE) failed: %s (throughput may drop)", esp_err_to_name(ps_err));
+  }
+  else
+  {
+    ESP_LOGI(TAG, "wifi power save disabled (WIFI_PS_NONE)");
+  }
 
   ESP_LOGI(TAG, "wifi_init_sta finished");
 

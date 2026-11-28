@@ -21,6 +21,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "lwip/sockets.h"
 
 #include "xiaozhi_appmode.h"
 #include "xiaozhi_camera.h"
@@ -69,9 +70,30 @@ static const char *HTML_HEAD =
     ".sz{color:#8b93a1;font-size:12px;flex:none;margin-left:8px}"
     ".hint{color:#9aa4b2;font-size:12px}"
     ".live{width:100%;border-radius:8px;display:block;background:#000}"
+    "input[type=file]{width:100%;color:#c9d1d9;font-size:12px;margin:2px 0 8px}"
+    ".btn{width:100%;padding:9px;border:0;border-radius:8px;background:#2f6fdd;color:#fff;font-size:14px}"
+    ".btn:active{opacity:.75}"
     "</style></head><body>";
 
 static const char *HTML_TAIL = "</body></html>";
+
+/* 上传卡片（上位机/手机 → SD 卡）。用 XHR 直接 POST 文件原始字节：
+ * 比 multipart/form-data 少一层解析，设备端 handler 只做 recv→fwrite。 */
+static const char *HTML_UPLOAD =
+    "<h4>文件上传（上位机 → SD 卡）</h4><div class=\"card\">"
+    "<input type=\"file\" id=\"upf\">"
+    "<button class=\"btn\" onclick=\"xzUp()\">上传到 /sdcard/UPLOAD/</button>"
+    "<div class=\"hint\" id=\"upm\">可传 .bin / .avi / .jpg 等任意文件，边收边写卡。</div>"
+    "<script>function xzUp(){var f=document.getElementById('upf').files[0];"
+    "var m=document.getElementById('upm');"
+    "if(!f){m.textContent='请先选择文件';return;}"
+    "var x=new XMLHttpRequest();"
+    "x.open('POST','/api/upload?path=UPLOAD/'+encodeURIComponent(f.name)+'&mkdir=1');"
+    "x.upload.onprogress=function(e){if(e.lengthComputable){m.textContent='上传中 '"
+    "+(e.loaded/1048576).toFixed(1)+' / '+(e.total/1048576).toFixed(1)+' MB';}};"
+    "x.onload=function(){m.textContent=x.responseText;};"
+    "x.onerror=function(){m.textContent='上传失败（连接中断）';};"
+    "m.textContent='上传中 ...';x.send(f);}</script></div>";
 
 /* ---------------- 小工具 ---------------- */
 
@@ -227,17 +249,46 @@ static const char *http_mime_of(const char *name)
     return "application/octet-stream";
 }
 
+/* 大块传输的连接调优：16KB 级一次 send 本身已经聚合得很好，Nagle 只会给
+ * 尾包额外加最多 40 ms 延迟（表现为"每秒只跳几块"），这里直接关掉。
+ * setsockopt 失败不影响功能，仅退回默认行为。 */
+static void http_sock_tune(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) {
+        return;
+    }
+    int nodelay = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+}
+
+/* 阻塞 socket 上循环写满：大块数据不能假定一次 send 全发出去 */
+static int http_send_all(int fd, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    while (len > 0) {
+        int n = send(fd, p, len, 0);
+        if (n <= 0) {
+            return -1;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 static void http_size_str(uint64_t bytes, char *dst, size_t cap)
 {
     /* 整数定点（x.y 格式）代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
+    /* 注意：CONFIG_NEWLIB_NANO_FORMAT=y 时 printf 不支持 %llu/%lld，
+     * 会把 %llu 原样吐成 "lu"（网页/上位机就显示不出大小）。
+     * 这里统一用 32 位定点：FAT32 单文件 < 4 GB、容量换算后数值都很小，不会溢出。 */
     if (bytes >= 1024ULL * 1024) {
-        uint64_t tenth = bytes * 10ULL / (1024ULL * 1024ULL);
-        snprintf(dst, cap, "%llu.%llu MB", (unsigned long long)(tenth / 10ULL),
-                 (unsigned long long)(tenth % 10ULL));
+        unsigned t = (unsigned)(bytes * 10ULL / (1024ULL * 1024ULL));
+        snprintf(dst, cap, "%u.%u MB", t / 10U, t % 10U);
     } else if (bytes >= 1024ULL) {
-        uint64_t tenth = bytes * 10ULL / 1024ULL;
-        snprintf(dst, cap, "%llu.%llu KB", (unsigned long long)(tenth / 10ULL),
-                 (unsigned long long)(tenth % 10ULL));
+        unsigned t = (unsigned)(bytes * 10ULL / 1024ULL);
+        snprintf(dst, cap, "%u.%u KB", t / 10U, t % 10U);
     } else {
         snprintf(dst, cap, "%u B", (unsigned)bytes);
     }
@@ -371,6 +422,12 @@ static esp_err_t index_handler(httpd_req_t *req)
                             ".then(function(j){if(j.mode!==cur){location.reload()}})"
                             ".catch(function(e){})},2000);</script>",
                             cur, cur);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* 上位机/手机上传（写到 /sdcard/UPLOAD/） */
+    err = httpd_resp_send_chunk(req, HTML_UPLOAD, strlen(HTML_UPLOAD));
     if (err != ESP_OK) {
         return err;
     }
@@ -511,16 +568,25 @@ static void http_json_escape(const char *src, char *dst, size_t cap)
 static esp_err_t http_json_entry(httpd_req_t *req, const char *name, const char *rel,
                                  bool is_dir, uint64_t size, bool *first)
 {
-    char esc_name[256];
-    char esc_rel[640];
+    /* static：httpd 任务栈只有 4~8 KB，1 KB 级缓冲不能放栈；
+     * handler 只在 httpd 任务里串行执行，不会重入。
+     * 不用 http_chunk_printf 的 512 B 缓冲：长路径/长文件名会把一条 JSON 截断，
+     * 上位机拿到残缺 JSON 后整页解析失败（表现为文件大小全 0、点下载报错）。 */
+    static char esc_name[256];
+    static char esc_rel[640];
+    static char line[1024];
     http_json_escape(name, esc_name, sizeof(esc_name));
     http_json_escape(rel, esc_rel, sizeof(esc_rel));
-    esp_err_t err = http_chunk_printf(req,
-                                      "%s{\"name\":\"%s\",\"path\":\"%s\",\"dir\":%s,\"size\":%llu}",
-                                      *first ? "" : ",", esc_name, esc_rel,
-                                      is_dir ? "true" : "false", (unsigned long long)size);
+    /* size 用 32 位：nano printf 不支持 %llu，之前输出成 "size":lu，
+     * 上位机 JSON 解析失败 → 文件列表大小全显示 0。FAT32 单文件 < 4 GB，32 位够。 */
+    int n = snprintf(line, sizeof(line), "%s{\"name\":\"%s\",\"path\":\"%s\",\"dir\":%s,\"size\":%u}",
+                     *first ? "" : ",", esc_name, esc_rel, is_dir ? "true" : "false", (unsigned)size);
     *first = false;
-    return err;
+    if (n <= 0) {
+        return ESP_FAIL;
+    }
+    size_t len = ((size_t)n >= sizeof(line)) ? (sizeof(line) - 1) : (size_t)n;
+    return httpd_resp_send_chunk(req, line, len);
 }
 
 /* GET /api/list?dir=<相对路径> -> [{name,path,dir,size}, ...]（先目录后文件）
@@ -653,11 +719,44 @@ static esp_err_t download_handler(httpd_req_t *req)
     const char *base = strrchr(full, '/');
     base = (base != NULL) ? base + 1 : full;
 
-    httpd_resp_set_type(req, http_mime_of(base));
-    char disp[320];
-    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", base);
-    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    http_sock_tune(req);
 
+    /* 关键：这里不再用 httpd_resp_send_chunk（chunked 没有 Content-Length）。
+     * 上位机/安卓 App 普遍先读 Content-Length 得到文件大小，再据此显示进度、
+     * 判断传输是否完整；chunked 时长度为 -1，界面就显示 0 B，有的实现还会直接
+     * 判为下载失败。所以改成"手工发响应头（带 Content-Length）+ 原始字节直发"，
+     * HEAD 请求只回头不传正文，App 探测大小时也能拿到正确值。 */
+    int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) {
+        free(buf);
+        fclose(fp);
+        return ESP_FAIL;
+    }
+
+    char hdr[512];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %u\r\n"
+                      "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Accept-Ranges: none\r\n"
+                      "\r\n",
+                      http_mime_of(base), (unsigned)st.st_size, base);
+    if (hn <= 0 || hn >= (int)sizeof(hdr) || http_send_all(fd, hdr, (size_t)hn) != 0) {
+        free(buf);
+        fclose(fp);
+        return ESP_FAIL;
+    }
+
+    /* HEAD：只回响应头（App 用它读文件大小），不读卡、不传正文 */
+    if (req->method == HTTP_HEAD) {
+        free(buf);
+        fclose(fp);
+        return ESP_OK;
+    }
+
+    int64_t t_dl = esp_timer_get_time();
     esp_err_t err = ESP_OK;
     size_t total = 0;
     while (total < (size_t)st.st_size) {
@@ -665,9 +764,9 @@ static esp_err_t download_handler(httpd_req_t *req)
         if (n == 0) {
             break; /* 卡被拔走/读失败 */
         }
-        err = httpd_resp_send_chunk(req, (const char *)buf, n);
-        if (err != ESP_OK) {
-            break; /* 客户端断开 */
+        if (http_send_all(fd, buf, n) != 0) {
+            err = ESP_FAIL; /* 客户端断开 */
+            break;
         }
         total += n;
     }
@@ -675,11 +774,16 @@ static esp_err_t download_handler(httpd_req_t *req)
     free(buf);
     fclose(fp);
 
-    if (err == ESP_OK) {
-        err = httpd_resp_send_chunk(req, NULL, 0);
+    /* 短读（卡被拔/读失败）：返回失败让 httpd 直接关连接。
+     * 已经承诺了 Content-Length，若不关，客户端会一直等剩余字节直到超时。 */
+    if (total != (size_t)st.st_size) {
+        err = ESP_FAIL;
     }
-    ESP_LOGI(TAG, "download %s: %u/%u bytes (%s)", rel, (unsigned)total, (unsigned)st.st_size,
-             (err == ESP_OK) ? "ok" : "aborted");
+
+    int64_t dl_us = esp_timer_get_time() - t_dl;
+    unsigned dl_kbps = (dl_us > 0) ? (unsigned)((uint64_t)total * 1000000ULL / (uint64_t)dl_us / 1024ULL) : 0;
+    ESP_LOGI(TAG, "download %s: %u/%u bytes in %u ms (%u KB/s, %s)", rel, (unsigned)total,
+             (unsigned)st.st_size, (unsigned)(dl_us / 1000), dl_kbps, (err == ESP_OK) ? "ok" : "aborted");
     return err;
 }
 
@@ -1122,6 +1226,156 @@ static esp_err_t ota_reboot_handler(httpd_req_t *req)
     return http_ota_json(req, "200 OK", "{\"ok\":true}");
 }
 
+/* ---------------- 文件上传（上位机 → SD 卡） ---------------- */
+
+/* POST /api/upload?path=UPLOAD/xxx.bin[&mkdir=1]
+ *   请求体 = 文件原始字节，长度必须由 Content-Length 给出。
+ *   不支持 Transfer-Encoding: chunked（curl -T / XHR / fetch 默认都带长度，
+ *   与 /api/ota/upload 的行为保持一致）。边收边写 SD，16KB 一块，不整文件入内存。
+ *   返回 {"ok":true,"path":"..","size":N,"ms":N,"kbps":N} */
+static esp_err_t upload_handler(httpd_req_t *req)
+{
+    if (xiaozhi_ota_busy()) {
+        return http_ota_json(req, "409 Conflict", "{\"ok\":false,\"err\":\"正在升级固件\"}");
+    }
+    if (!xiaozhi_sdcard_cache_ready()) {
+        return http_ota_json(req, "503 Service Unavailable", "{\"ok\":false,\"err\":\"SD 卡未就绪\"}");
+    }
+
+    size_t total = req->content_len;
+    if (total == 0) {
+        return http_ota_json(req, "400 Bad Request", "{\"ok\":false,\"err\":\"需要 Content-Length\"}");
+    }
+
+    char query[256];
+    char raw[224];
+    char rel[192] = "";
+    bool mkdir = false;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "path", raw, sizeof(raw)) == ESP_OK &&
+            !http_url_decode(raw, rel, sizeof(rel))) {
+            return http_ota_json(req, "400 Bad Request", "{\"ok\":false,\"err\":\"path 编码非法\"}");
+        }
+        if (httpd_query_key_value(query, "mkdir", raw, sizeof(raw)) == ESP_OK) {
+            mkdir = (raw[0] != '0');
+        }
+    }
+    if (rel[0] == '\0') {
+        /* 没给 path：按开机毫秒数生成默认文件名，便于上位机"直接推流" */
+        snprintf(rel, sizeof(rel), "%s/UP_%08x.bin", XIAOZHI_HTTP_UPLOAD_DIR,
+                 (unsigned)(esp_timer_get_time() / 1000));
+    }
+    if (!http_path_ok(rel)) {
+        return http_ota_json(req, "400 Bad Request", "{\"ok\":false,\"err\":\"非法 path\"}");
+    }
+
+    /* 建父目录：UPLOAD 目录无条件建；带 mkdir=1 时一级父目录也建出来 */
+    char dir[200];
+    snprintf(dir, sizeof(dir), "%s", rel);
+    char *slash = strrchr(dir, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        if (dir[0] != '\0' && (mkdir || strcmp(dir, XIAOZHI_HTTP_UPLOAD_DIR) == 0)) {
+            char dir_full[240];
+            http_full_path(dir_full, sizeof(dir_full), dir);
+            (void)xiaozhi_sdcard_ensure_dir(dir_full);
+        }
+    }
+
+    char full[260];
+    http_full_path(full, sizeof(full), rel);
+
+    FILE *fp = fopen(full, "wb");
+    if (fp == NULL) {
+        return http_ota_json(req, "500 Internal Server Error", "{\"ok\":false,\"err\":\"创建文件失败\"}");
+    }
+
+    http_sock_tune(req);
+
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_RX_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = (uint8_t *)malloc(XIAOZHI_HTTP_RX_CHUNK);
+    }
+    if (buf == NULL) {
+        fclose(fp);
+        (void)remove(full);
+        return http_ota_json(req, "500 Internal Server Error", "{\"ok\":false,\"err\":\"内存不足\"}");
+    }
+
+    int64_t t0 = esp_timer_get_time();
+    size_t done = 0;
+    int timeouts = 0;
+    bool io_ok = true;
+    while (done < total) {
+        size_t want = (total - done > XIAOZHI_HTTP_RX_CHUNK) ? XIAOZHI_HTTP_RX_CHUNK : (total - done);
+        int n = httpd_req_recv(req, (char *)buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            /* 手机/PC 端抖动：单次超时（recv_wait_timeout=10s）后重试，连续 5 次才放弃 */
+            if (++timeouts > 5) {
+                ESP_LOGE(TAG, "upload: recv timeout too many times, abort");
+                io_ok = false;
+                break;
+            }
+            continue;
+        }
+        if (n <= 0) {
+            ESP_LOGE(TAG, "upload: recv failed (%d), abort", n);
+            io_ok = false;
+            break;
+        }
+        timeouts = 0;
+        if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+            ESP_LOGE(TAG, "upload: write failed at %u", (unsigned)done);
+            io_ok = false;
+            break;
+        }
+        done += (size_t)n;
+    }
+    free(buf);
+
+    if (fflush(fp) != 0) {
+        io_ok = false;
+    }
+    if (fclose(fp) != 0) {
+        io_ok = false;
+    }
+
+    int64_t dur_us = esp_timer_get_time() - t0;
+    unsigned kbps = (dur_us > 0) ? (unsigned)((uint64_t)done * 1000000ULL / (uint64_t)dur_us / 1024ULL) : 0;
+
+    if (!io_ok || done != total) {
+        (void)remove(full); /* 半截文件不留在卡上，避免上位机误当成完整文件 */
+        ESP_LOGE(TAG, "upload %s: failed at %u/%u bytes", rel, (unsigned)done, (unsigned)total);
+        char ej[192];
+        char num[24];
+        size_t eoff = 0;
+        ej[0] = '\0';
+        (void)http_ota_append(ej, sizeof(ej), &eoff, "{\"ok\":false,\"err\":\"写入中断\",\"size\":");
+        snprintf(num, sizeof(num), "%u}", (unsigned)done);
+        (void)http_ota_append(ej, sizeof(ej), &eoff, num);
+        return http_ota_json(req, "500 Internal Server Error", ej);
+    }
+
+    ESP_LOGI(TAG, "upload %s: %u bytes in %u ms (%u KB/s)", rel, (unsigned)done,
+             (unsigned)(dur_us / 1000), kbps);
+
+    /* static：httpd 任务栈只有 4~8 KB，320 B 的 JSON 不放栈上；handler 串行执行，安全 */
+    static char resp[384];
+    char rel_json[400];
+    char num[64];
+    size_t off = 0;
+    http_json_escape(rel, rel_json, sizeof(rel_json));
+    resp[0] = '\0';
+    (void)http_ota_append(resp, sizeof(resp), &off, "{\"ok\":true,\"path\":\"");
+    (void)http_ota_append(resp, sizeof(resp), &off, rel_json);
+    snprintf(num, sizeof(num), "\",\"size\":%u,\"ms\":%u,\"kbps\":%u}", (unsigned)done,
+             (unsigned)(dur_us / 1000), kbps);
+    (void)http_ota_append(resp, sizeof(resp), &off, num);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, resp);
+}
+
 /* ---------------- MJPEG 实时预览 ---------------- */
 
 /* 预览任务每帧回调（同步执行）：只做一次 memcpy，绝不能阻塞 */
@@ -1255,8 +1509,8 @@ static void http_serve_stream(httpd_req_t *req)
     /* 定点整数代替 %.1f（nano printf 不支持浮点） */
     float fps = (dur_us > 0) ? ((float)sent * 1000000.0f / (float)dur_us) : 0.0f;
     unsigned fps10 = (unsigned)(fps * 10.0f + 0.5f);
-    ESP_LOGI(TAG, "stream stop: %u frames in %lld ms (%u.%u fps)", (unsigned)sent, (long long)(dur_us / 1000),
-             fps10 / 10U, fps10 % 10U);
+    ESP_LOGI(TAG, "stream stop: %u frames in %u ms (%u.%u fps)", (unsigned)sent,
+             (unsigned)(dur_us / 1000), fps10 / 10U, fps10 % 10U);
 }
 
 static void http_stream_task(void *arg)
@@ -1364,8 +1618,8 @@ esp_err_t xiaozhi_http_init(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = XIAOZHI_HTTP_PORT;
-    /* 原 10 个，新增 5 个 OTA 路由（list/apply/upload/status/reboot）后调到 16 */
-    config.max_uri_handlers = 16;
+    /* 原 10 个，新增 5 个 OTA 路由（list/apply/upload/status/reboot）+ /api/upload 后调到 18 */
+    config.max_uri_handlers = 18;
     config.max_open_sockets = XIAOZHI_HTTP_MAX_SOCKETS;
     config.lru_purge_enable = true;
     /* 对端异常断开时尽快让 send 失败，避免推流任务卡在发不出去的 socket 上占住名额 */
@@ -1396,6 +1650,8 @@ esp_err_t xiaozhi_http_init(void)
     static const httpd_uri_t uri_index2 = {.uri = "/index.html", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_list = {.uri = "/list", .method = HTTP_GET, .handler = list_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_dl = {.uri = "/download", .method = HTTP_GET, .handler = download_handler, .user_ctx = NULL};
+    /* HEAD /download：上位机用它探测文件大小（返回 Content-Length，无正文） */
+    static const httpd_uri_t uri_dl_head = {.uri = "/download", .method = HTTP_HEAD, .handler = download_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_status = {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_api_list = {.uri = "/api/list", .method = HTTP_GET, .handler = api_list_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_mode = {.uri = "/api/mode", .method = HTTP_GET, .handler = mode_handler, .user_ctx = NULL};
@@ -1406,11 +1662,14 @@ esp_err_t xiaozhi_http_init(void)
     static const httpd_uri_t uri_ota_apply = {.uri = "/api/ota/apply", .method = HTTP_POST, .handler = ota_apply_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_ota_upload = {.uri = "/api/ota/upload", .method = HTTP_POST, .handler = ota_upload_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_ota_reboot = {.uri = "/api/ota/reboot", .method = HTTP_POST, .handler = ota_reboot_handler, .user_ctx = NULL};
+    /* 高速上传（上位机 → SD 卡） */
+    static const httpd_uri_t uri_upload = {.uri = "/api/upload", .method = HTTP_POST, .handler = upload_handler, .user_ctx = NULL};
 
     (void)httpd_register_uri_handler(s_server, &uri_index);
     (void)httpd_register_uri_handler(s_server, &uri_index2);
     (void)httpd_register_uri_handler(s_server, &uri_list);
     (void)httpd_register_uri_handler(s_server, &uri_dl);
+    (void)httpd_register_uri_handler(s_server, &uri_dl_head);
     (void)httpd_register_uri_handler(s_server, &uri_status);
     (void)httpd_register_uri_handler(s_server, &uri_api_list);
     (void)httpd_register_uri_handler(s_server, &uri_mode);
@@ -1420,6 +1679,7 @@ esp_err_t xiaozhi_http_init(void)
     (void)httpd_register_uri_handler(s_server, &uri_ota_apply);
     (void)httpd_register_uri_handler(s_server, &uri_ota_upload);
     (void)httpd_register_uri_handler(s_server, &uri_ota_reboot);
+    (void)httpd_register_uri_handler(s_server, &uri_upload);
 
     http_update_url(true);
     ESP_LOGI(TAG, "init ok: port=%d, frame=%d KB, stream by xiaozhi_camview tap", XIAOZHI_HTTP_PORT,

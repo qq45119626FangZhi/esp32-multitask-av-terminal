@@ -20,6 +20,7 @@
 #include "xiaozhi_time.h"
 #include "xiaozhi_recorder.h"
 #include "xiaozhi_http.h"
+#include "xiaozhi_net.h"
 #include "xiaozhi_ota.h"
 
 void adc_button_cb(void *arg, void *usr_data);
@@ -137,6 +138,9 @@ void app_main(void)
     //   浏览/下载 SD 卡文件、看 MJPEG 实时预览（预览只在监控模式可用）
     // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
     xiaozhi_http_init();
+    // 上位机高速 TCP 通道（默认 8080）：纯二进制收发，给 PC 上位机做批量上传/下载。
+    // 与 HTTP 独立端口、独立任务，失败不影响网页与语音。
+    xiaozhi_net_init();
 
     /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
     xiaozhi_task_create(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", XIAOZHI_STACK_16K, NULL,

@@ -19,6 +19,7 @@ idf_component_register(
     "internet/xiaozhi_time.c"
     "internet/xiaozhi_ws.c"
     "internet/xiaozhi_http.c"
+    "internet/xiaozhi_net.c"
     "audio/xiaozhi_audio.c"
     "audio/xiaozhi_audio_encoder.c"
     "audio/xiaozhi_audio_decoder.c"

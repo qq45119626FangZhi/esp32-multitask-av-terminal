@@ -547,14 +547,14 @@ static void xiaozhi_lvgl_detail_fmt_size(uint64_t bytes, char *buf, size_t len)
 {
     const uint64_t mb = 1024ULL * 1024ULL;
     const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
+    /* CONFIG_NEWLIB_NANO_FORMAT=y 不支持 %llu：会原样输出 "lu"。
+     * 转成 32 位 tenths（GB 级也只有几万，不会溢出）。 */
     if (bytes >= gb) {
-        uint64_t tenth = (bytes * 10ULL + gb / 2ULL) / gb;
-        snprintf(buf, len, "%llu.%llu GB",
-                 (unsigned long long)(tenth / 10ULL), (unsigned long long)(tenth % 10ULL));
+        unsigned t = (unsigned)((bytes * 10ULL + gb / 2ULL) / gb);
+        snprintf(buf, len, "%u.%u GB", t / 10U, t % 10U);
     } else {
-        uint64_t tenth = (bytes * 10ULL + mb / 2ULL) / mb;
-        snprintf(buf, len, "%llu.%llu MB",
-                 (unsigned long long)(tenth / 10ULL), (unsigned long long)(tenth % 10ULL));
+        unsigned t = (unsigned)((bytes * 10ULL + mb / 2ULL) / mb);
+        snprintf(buf, len, "%u.%u MB", t / 10U, t % 10U);
     }
 }
 
