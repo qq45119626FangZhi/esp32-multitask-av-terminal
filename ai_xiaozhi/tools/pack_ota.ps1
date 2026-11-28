@@ -6,7 +6,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1 -Versions 1.0.0,2.0.0,3.0.0
 #
 # 产物：<工程根>\OTA\ai_xiaozhi_V1.0.bin、ai_xiaozhi_V2.0.bin
-#   - 包就是 build\atguigu_aixiaozhi.bin（app 分区镜像，不是 merge 出来的全片镜像）
+#   - 包就是 build\esp32_aixiaozhi.bin（app 分区镜像，不是 merge 出来的全片镜像）
 #   - 设备端设备详情页（SW2 双击）/ App OTA 列表都会显示镜像里的版本号
 #
 # 说明：版本号通过 CMakeCache 变量 XZ_OTA_VER 覆盖（见根 CMakeLists.txt），
@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $root) { $root = (Get-Location).Path }
 $outDir = Join-Path $root 'OTA'
-$bin = Join-Path $root 'build\atguigu_aixiaozhi.bin'
+$bin = Join-Path $root 'build\esp32_aixiaozhi.bin'
 
 if (-not (Test-Path $IdfProfile)) { throw "找不到 IDF 环境脚本: $IdfProfile" }
 . $IdfProfile

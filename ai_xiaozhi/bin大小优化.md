@@ -1,0 +1,493 @@
+# bin 大小优化规划
+
+> 目标：在不改变现有功能、交互和业务逻辑的前提下，尽可能减小 app bin，给 A/B OTA 留出安全余量。  
+> 本文只做规划，不直接修改代码、不直接改 sdkconfig、不动分区表；每阶段执行前需确认。
+
+---
+
+## 1. 当前基线
+
+### 1.1 当前固件与分区
+
+| 项目 | 数值 |
+|---|---:|
+| OTA 包 `OTA/ai_xiaozhi_V1.0.bin` | 3,798,256 字节 ≈ 3.62 MiB |
+| OTA 包 `OTA/ai_xiaozhi_V2.0.bin` | 3,798,256 字节 ≈ 3.62 MiB |
+| `ota_0` 分区 | `0x3D0000` = 3,997,696 字节 ≈ 3.81 MiB |
+| `ota_1` 分区 | `0x3D0000` = 3,997,696 字节 ≈ 3.81 MiB |
+| 当前剩余空间 | 199,440 字节 ≈ 195 KiB |
+| model 分区 | `0x4E000` = 319,488 字节，srmodels 约 291,043 字节 |
+| Flash | 8 MiB |
+| IDF | 5.3.4 |
+| 工程名 | `esp32_aixiaozhi` |
+
+结论：
+
+- 当前 app bin 已经接近 OTA 槽上限，**只剩约 195KB**。
+- 后续只要增加页面、字体、协议或组件，就可能 OTA 失败。
+- 8MB Flash 下 A/B 双槽已经基本到顶，**不能靠扩大分区解决**，只能减体积或减功能。
+- `QIO 80MHz` 只影响 Flash 读取/启动速度，不减小 bin。
+
+### 1.2 体积目标
+
+| 目标 | bin 目标 | 剩余空间 | 说明 |
+|---|---:|---:|---|
+| 最低安全线 | ≤ 3.50 MiB | ≥ 300KB | 建议至少达到 |
+| 推荐目标 | ≤ 3.30 MiB | ≥ 500KB | 给后续迭代留余量 |
+| 进取目标 | ≤ 3.10 MiB | ≥ 700KB | 需要动字体/TLS/BLE 等大头 |
+
+优先级：**先做零功能风险项，再做可验证的组件裁剪，最后才评估 TLS/BLE 等中风险项。**
+
+---
+
+## 2. 约束与原则
+
+### 2.1 不允许改变的内容
+
+- 不改三模式状态机和 enter/exit 顺序。
+- 不改语音链路的采样率、Opus 参数、任务优先级、core 绑定和 ringbuf 大小。
+- 不改摄像头取帧、frame tap、LVGL 视频视图和 JPEG 解码流程。
+- 不改 HTTP MJPEG 协议、multipart 格式和网页/Android 接口。
+- 不改 OTA 的 A/B 分区、回滚链路和上传接口。
+- 不改 SD 卡录像切片、循环覆盖、降频重挂载和录像降级逻辑。
+- 不关闭 TLS 证书校验来换体积。
+- 不删除现场排障必需的 `ESP_LOGE/ESP_LOGW`。
+
+### 2.2 允许改变的内容
+
+- 编译优化级别、链接裁剪、日志级别。
+- 未使用组件、未使用字体、未使用 LVGL widget。
+- 未使用摄像头 sensor 驱动、未使用音频 codec。
+- 未使用依赖（例如只被注释掉的 qrcode 调用）。
+- 不改变功能的资源裁剪。
+
+### 2.3 不建议的做法
+
+- 不建议关闭 Wi-Fi/BLE/TLS/Opus/esp-sr/摄像头/HTTPD/OTA。
+- 不建议为省空间关闭证书校验。
+- 不建议把中文字体裁剪成只含源码里的字：AI 回复是动态文本，裁剪会导致缺字。
+- 不建议把 Emoji 字体裁剪成固定几个：服务端可能下发新 Emoji。
+- 不建议先改分区表；A/B 双槽已经到 8MB 上限，改分区是产品决策，不是体积优化。
+- 不建议用“压缩 OTA 包”当作第一方案；当前 OTA 是原始镜像写入，压缩需要自定义方案。
+
+---
+
+## 3. 阶段 0：建立基线（必须先做）
+
+### 3.1 目的
+
+先知道 3.62MB 里到底是谁占的，避免盲目删代码。
+
+### 3.2 操作
+
+在工程根目录执行：
+
+```bash
+idf.py build
+idf.py size
+idf.py size-components
+idf.py size-files
+```
+
+同时保留：
+
+- `build/esp32_aixiaozhi.bin` 的实际大小。
+- `build/esp32_aixiaozhi.map`。
+- `idf.py size-components` 的前 15 名。
+- `idf.py size-files` 的前 30 名。
+- `idf.py partition-table` 输出。
+
+### 3.3 记录表
+
+| 指标 | 优化前 | 阶段 1 后 | 阶段 2 后 | 阶段 3 后 |
+|---|---:|---:|---:|---:|
+| app bin 字节 |  |  |  |  |
+| 剩余 OTA 空间 | 199,440 |  |  |  |
+| Flash 占用 |  |  |  |  |
+| IRAM 占用 |  |  |  |  |
+| DRAM 占用 |  |  |  |  |
+
+### 3.4 验收
+
+- 能说清 Top 5 组件是什么。
+- 能说清 Top 10 文件是什么。
+- 能确认 `font_puhui_14_1`、`font_emoji_64`、mbedTLS、WiFi/BT、esp-sr/esp-dl、LVGL 各自占比。
+
+---
+
+## 4. 阶段 1：零功能风险优化
+
+> 目标：不改任何业务逻辑，仅通过编译、链接、日志和未使用依赖减体积。  
+> 预计收益：约 30~100KB，具体以 `size-components` 为准。
+
+### 4.1 编译优化
+
+menuconfig 路径：`Compiler options`。
+
+| 选项 | 建议 | 说明 |
+|---|---|---|
+| Optimization Level | `Optimize for size (-Os)` | 默认如果是 `-Og`，改 `-Os` 通常收益明显 |
+| Link Time Optimization | 先评估后开启 | LTO 可能进一步减体积，但可能暴露链接问题 |
+| Assertion Level | 暂不动 | 先不改断言行为，避免影响排障 |
+| C++ Exceptions/RTTI | 确认无 C++ 依赖后再关 | 有组件用 C++ 时不要贸然关 |
+
+同时确认链接器已启用：
+
+- `-ffunction-sections`
+- `-fdata-sections`
+- `-Wl,--gc-sections`
+
+IDF 默认通常已开启，但要用 map 文件确认没有被关闭。
+
+### 4.2 日志级别
+
+menuconfig 路径：`Component config → Log output`。
+
+| 选项 | 建议 | 风险 |
+|---|---|---|
+| Default log verbosity | `Warning` 或 `Error` | 减少 `ESP_LOGI` 字符串，功能不变 |
+| Maximum log verbosity | `Warning` 或 `Error` | 编译期裁掉高等级日志 |
+| Bootloader log level | `Warning` | 减少启动日志 |
+| `esp_err_to_name` 全量表 | 评估关闭 | 日志里错误名会变成数字，排障略受影响 |
+
+注意：
+
+- 保留 `ESP_LOGE` 和关键 `ESP_LOGW`。
+- 不建议把所有日志都关掉，现场排障会变困难。
+
+### 4.3 未使用依赖清理
+
+当前 `main/idf_component.yml` 直接依赖：
+
+- `78/xiaozhi-fonts`
+- `espressif/button`
+- `espressif/esp-dl`
+- `espressif/esp-sr`
+- `espressif/esp32-camera`
+- `espressif/esp_audio_codec`
+- `espressif/esp_codec_dev`
+- `espressif/esp_jpeg`
+- `espressif/esp_lvgl_port`
+- `espressif/esp_websocket_client`
+- `espressif/qrcode`
+
+优先检查：
+
+1. `espressif/qrcode`
+   - `main/internet/xiaozhi_wifi.c` 里 `esp_qrcode_generate()` 已被注释。
+   - 当前屏幕二维码用的是 LVGL 的 `lv_qrcode_create()`，不是 `esp_qrcode_*`。
+   - 如果全工程没有其他 `esp_qrcode_*` 调用，可以移除该依赖和 `#include "qrcode.h"`。
+   - 这属于“死代码/未使用依赖清理”，不改变功能。
+
+2. `espressif/esp-dl`
+   - 它是 `esp-sr` 的依赖，不能直接删。
+   - 先确认 `esp-sr` 是否必须带 `esp-dl`，不要盲目移除。
+
+3. `espressif/esp_jpeg` 与 `esp_new_jpeg`
+   - `esp32-camera` 用 `esp_jpeg`；`esp-dl` 可能带 `esp_new_jpeg`。
+   - 先看 map，确认是否真的重复链接；不要直接删依赖。
+
+### 4.4 阶段 1 验收
+
+- `idf.py build` 通过。
+- 启动、WiFi、BLE 配网、语音唤醒、监控预览、门铃、网页/App、OTA 全部回归。
+- 记录 bin 大小变化。
+- 如果 LTO 导致异常，回退 LTO，保留 `-Os` 和日志优化。
+
+---
+
+## 5. 阶段 2：安全组件裁剪
+
+> 目标：只关闭确定未使用的组件/驱动/字体/widget。  
+> 预计收益：约 80~250KB，具体取决于组件配置。
+
+### 5.1 字体与 Emoji
+
+当前代码使用：
+
+- `font_puhui_14_1`：界面中文、标题、详情页、地址条。
+- `font_emoji_64`：中央 Emoji。
+- `lv_font_montserrat_14`：WiFi 图标。
+- `lv_font_montserrat_12`：时间。
+
+代码中还有：
+
+- `extern const lv_font_t font_puhui_16_4;`
+- `extern const lv_font_t font_puhui_20_4;`
+
+但当前没有看到实际使用点。需要：
+
+1. 用 `idf.py size-files` 确认 `font_puhui_16_4`、`font_puhui_20_4` 是否被链接进 bin。
+2. 如果被链接，移除未使用的 extern 引用，确认对应字体对象没有被强制链接。
+3. 如果 `78/xiaozhi-fonts` 组件配置会编译所有字号，关闭未使用字号。
+
+安全边界：
+
+- **不要裁剪 `font_puhui_14_1` 的中文字符集**：AI 回复是动态文本，裁剪会缺字。
+- **不要裁剪 `font_emoji_64` 的 Emoji 集合**：服务端可能下发新 Emoji。
+- 只处理“完全未使用”的 16/20 字号。
+
+### 5.2 LVGL widget 裁剪
+
+检查当前实际使用的控件：
+
+- `lv_obj`
+- `lv_label`
+- `lv_image`
+- `lv_bar`
+- `lv_qrcode`
+- 可能还有 `lv_button`、`lv_line` 等
+
+在 menuconfig 的 LVGL 配置中：
+
+- 关闭 demo、example、benchmark。
+- 关闭未使用的 widget：chart、table、calendar、keyboard、textarea、roller、dropdown、slider、switch、win、tabview 等。
+- 关闭未使用的 theme、font、image decoder。
+- 保留 `LV_USE_QRCODE`，因为配网二维码在用。
+
+风险：
+
+- LVGL widget 之间有依赖，关多了可能编译失败。
+- 必须逐项编译 + 页面回归，不要一次性全关。
+
+### 5.3 摄像头 sensor 裁剪
+
+当前只用 OV2640。
+
+在 `esp32-camera` 配置中：
+
+- 只保留 OV2640。
+- 关闭 OV7725、OV7670、OV3660、OV5640、GC0308、GC032A、SC030IOT 等未使用 sensor。
+- 保留 JPEG/DVP 和 PSRAM 支持。
+
+收益通常不大，但属于安全裁剪。
+
+### 5.4 音频 codec 裁剪
+
+当前语音链路只用 Opus。
+
+检查 `esp_audio_codec` 配置：
+
+- 保留 Opus encoder/decoder。
+- 关闭 AAC、AMR、MP3、G711、ADPCM 等未使用 codec。
+- 不改 Opus 参数、帧长、采样率和任务逻辑。
+
+风险：
+
+- 如果某个 codec 被组件默认链接，关闭后可能编译失败；需要逐项验证。
+- 不要动 `esp_codec_dev` 的 ES8311 支持。
+
+### 5.5 esp-sr / esp-dl 裁剪
+
+当前使用：
+
+- 唤醒词模型 `"M"`
+- VAD
+- AFE feed/fetch
+
+可以评估：
+
+- 关闭未使用的唤醒词模型、命令词模型、语言模型。
+- 只保留实际使用的 `"M"` 模型。
+- 保留 VAD、AFE、`dl_fft`、`esp-dsp` 等现有依赖。
+
+注意：
+
+- model 分区只有 319,488 字节，srmodels 约 291,043 字节；**model 分区本身不是 app bin 的主要部分**。
+- 不要为了减 app bin 去动 model 分区；先看 `size-components` 里 esp-sr/esp-dl 的代码占比。
+
+### 5.6 阶段 2 验收
+
+- 编译通过。
+- 配网二维码仍能显示。
+- 语音唤醒、VAD、打断、上下行语音正常。
+- 监控预览、录像、HTTP 推流正常。
+- 门铃 20s 录像、自动停止正常。
+- 网页/Android 状态、模式、文件浏览正常。
+- OTA 上传/回滚正常。
+
+---
+
+## 6. 阶段 3：中风险优化（需单独确认）
+
+> 这些项可能保持“用户功能”不变，但会改变证书管理、蓝牙协议栈或组件实现，必须单独评审。
+
+### 6.1 TLS 证书 bundle
+
+当前 `xiaozhi_ws.c` 使用：
+
+- `esp_crt_bundle_attach`
+
+可评估：
+
+- 只保留 xiaozhi 服务器所需根 CA，替换完整证书 bundle。
+- 或固定服务器证书/中间 CA。
+
+收益：可能几十 KB。
+
+风险：
+
+- 服务器换证书/换 CA 后，设备可能连不上。
+- 必须保留证书校验，不能改成“跳过校验”。
+- 需要确认服务器证书更新策略。
+
+### 6.2 BLE 协议栈
+
+当前使用 Bluedroid + `wifi_prov_mgr`。
+
+可评估：
+
+- 只做 BLE 配网时，是否可切换到 NimBLE。
+- 关闭 Classic BT、未使用 profile。
+
+收益：可能几十到上百 KB。
+
+风险：
+
+- 配网流程、二维码、`FREE_BTDM` 释放行为都要重新回归。
+- `wifi_prov_scheme_ble` 与 NimBLE 的兼容性必须实测。
+- 不建议在未验证前直接替换。
+
+### 6.3 mbedTLS 功能裁剪
+
+可评估：
+
+- 关闭未使用的 TLS 版本、cipher suite、DTLS、PSK。
+- 保留 WSS 所需 TLS 1.2/1.3 和证书校验。
+
+风险：
+
+- 可能导致 WSS 握手失败。
+- 必须用真实服务器回归。
+
+### 6.4 不建议动的项
+
+- 不改分区表。
+- 不改 OTA A/B 布局。
+- 不删 HTTPD/OTA/WS/camera/audio 核心组件。
+- 不关闭证书校验。
+- 不删除 `ESP_LOGE`。
+
+---
+
+## 7. 推荐执行顺序
+
+```text
+阶段 0：基线测量
+  ↓
+阶段 1：-Os + 日志 + 未使用依赖
+  ↓
+阶段 2：字体 16/20、LVGL widget、camera sensor、audio codec、esp-sr 未用模型
+  ↓
+阶段 3：TLS bundle、NimBLE、mbedTLS 裁剪（需确认）
+  ↓
+回归 + 记录 + 决定是否继续
+```
+
+建议先做到：
+
+- **bin ≤ 3.50 MiB，剩余 ≥ 300KB**：满足基本安全。
+- 再争取 **bin ≤ 3.30 MiB，剩余 ≥ 500KB**：给后续功能留余量。
+- 不要为了追求极限体积牺牲语音、监控、OTA 的稳定性。
+
+---
+
+## 8. 每阶段回归清单
+
+### 8.1 基础
+
+- [ ] 上电启动正常，无 panic/reboot。
+- [ ] WiFi 连接、断线重连正常。
+- [ ] BLE 配网、二维码显示、配网结束释放 BTDM 正常。
+- [ ] SNTP 时间同步正常。
+
+### 8.2 语音
+
+- [ ] 唤醒词可用。
+- [ ] VAD 起停正常。
+- [ ] 上行 Opus 发送正常。
+- [ ] 下行 Opus 解码播放正常。
+- [ ] 播放中打断正常。
+- [ ] 音量/静音正常。
+
+### 8.3 监控
+
+- [ ] 进入监控模式，LCD 预览正常。
+- [ ] 预览目标 10fps 无明显下降。
+- [ ] SD 录像正常，180s 切片正常。
+- [ ] HTTP MJPEG 网页端正常。
+- [ ] Android App 拉流、模式切换、状态、文件浏览正常。
+- [ ] 门铃 20s 事件录像、自动停止正常。
+- [ ] SD 掉盘/重挂载/录像降级正常。
+
+### 8.4 OTA / 存储
+
+- [ ] `/api/ota/upload` 上传正常。
+- [ ] SD 卡 OTA 包安装正常。
+- [ ] A/B 分区切换正常。
+- [ ] `mark valid` 回滚链路正常。
+- [ ] 升级后版本号、设备详情页正常。
+- [ ] SD 卡文件浏览/下载正常。
+
+### 8.5 体积
+
+- [ ] `idf.py size` 记录变化。
+- [ ] bin ≤ 目标值。
+- [ ] OTA 槽剩余 ≥ 300KB（最低）。
+- [ ] 没有新增 IRAM/DRAM 溢出。
+
+---
+
+## 9. 风险登记
+
+| 风险 | 影响 | 规避 |
+|---|---|---|
+| `-Os`/LTO 改变时序 | 语音/摄像头偶发异常 | 分阶段开启，逐项回归 |
+| 日志降级 | 现场排障困难 | 保留 ERROR/WARN，保留关键日志 |
+| 字体裁剪 | AI 动态中文/Emoji 缺字 | 只删未使用字号，不裁剪 14/emoji 字符集 |
+| LVGL widget 裁剪 | 页面编译失败/控件缺失 | 逐项关闭，页面回归 |
+| camera sensor 裁剪 | 换摄像头型号不支持 | 当前只用 OV2640 才做 |
+| audio codec 裁剪 | 某个 codec 编译失败 | 只保留 Opus，逐项验证 |
+| TLS bundle 裁剪 | 服务器换证后连不上 | 固定 CA + 明确更新策略 |
+| NimBLE 替换 | 配网失败/释放内存行为变化 | 单独评审，完整配网回归 |
+| 分区调整 | OTA 回滚/升级失败 | 本方案不动分区 |
+
+---
+
+## 10. 待确认问题
+
+执行前请确认：
+
+1. `font_puhui_16_4`、`font_puhui_20_4` 是否确实没有使用？
+2. `espressif/qrcode` 是否只被注释代码引用，可以移除？
+3. 是否可以接受把日志默认级别降到 Warning/Error？
+4. 是否可以评估 LTO？如果 LTO 不稳定，是否接受只开 `-Os`？
+5. TLS 是否允许改成固定 CA/证书？服务器证书更新策略是什么？
+6. BLE 是否允许评估 NimBLE？配网流程是否必须保持 Bluedroid？
+7. 是否有“必须保留”的调试日志或组件？
+8. 目标体积是“最低 300KB 余量”还是“尽量到 500KB 以上”？
+
+---
+
+## 11. 建议的下一步
+
+1. 先执行阶段 0，拿到 `size-components` / `size-files` 结果。
+2. 根据结果确定 Top 5 优化对象，不按猜测动手。
+3. 先做阶段 1，确认 bin 变化和功能回归。
+4. 再做阶段 2，按“字体 → LVGL → sensor → codec → esp-sr”的顺序逐项验证。
+5. 阶段 3 单独评审，不跟阶段 1/2 混在一起。
+6. 每阶段保留 bin 大小、map 文件和回归记录。
+
+---
+
+## 12. 结论
+
+当前 3.62MB / 3.81MB 的 OTA 布局只剩约 195KB，**必须优化**。
+
+最稳妥的路线是：
+
+> 先 `-Os` + 日志 + 未使用依赖，  
+> 再清未使用字体/LVGL widget/camera sensor/audio codec，  
+> 最后才评估 TLS bundle 和 NimBLE。
+
+按这个顺序，目标先做到 **剩余 ≥ 300KB**，再争取 **≥ 500KB**，同时保持语音、监控、门铃、网页/App、OTA 的现有功能和逻辑不变。
