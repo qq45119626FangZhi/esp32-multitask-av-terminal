@@ -13,8 +13,8 @@
         上行 PUT <path> <len>  → 设备回 +OK，随后推 len 字节，写完回 +DONE
         下行 GET <path>        → 设备回 +OK <size>，随后推 size 字节
     * HTTP 通道（设备 80 端口）：
-        上行 POST /api/upload?path=UPLOAD/x.bin  （body = 原始字节）
-        下行 GET  /download?path=UPLOAD/x.bin
+        上行 POST /api/upload?path=xiaozhi/upload/x.bin  （body = 原始字节）
+        下行 GET  /download?path=xiaozhi/upload/x.bin
     * 速率按 1 KB = 1024 B 计算，另附 Mbps（1 Mbit = 1e6 bit）便于和 WiFi 标称值对照。
 """
 
@@ -27,8 +27,8 @@ import time
 import urllib.parse
 
 CHUNK = 1024 * 1024  # 1 MB 一块，够大且不占太多内存
-BENCH_TCP = "BENCH/speed_bench.bin"
-BENCH_HTTP = "UPLOAD/speed_bench.bin"
+BENCH_TCP = "xiaozhi/upload/speed_bench.bin"
+BENCH_HTTP = "xiaozhi/upload/speed_bench.bin"
 
 
 def human_rate(nbytes, seconds):

@@ -90,7 +90,7 @@ void app_main(void)
     // SD卡存储初始化（M1）：上电挂载 + 容量/写速日志 + 拔卡自动重挂载
     // XIAOZHI_SD_ENABLE=0 时为空实现，不影响既有语音链路
     xiaozhi_sdcard_init();
-    // OTA 升级（M7）：打印运行槽/版本/目标槽，创建 /sdcard/OTA 目录。
+    // OTA 升级（M7）：打印运行槽/版本/目标槽，创建 /sdcard/xiaozhi/ota 目录。
     // 必须在 xiaozhi_sdcard_init() 之后、xiaozhi_http_init() 之前（HTTP 路由要用到本模块）
     xiaozhi_ota_init();
     // 首页右下角显示固件版本（V1.0），版本号唯一来源是 CMakeLists 的 project(... VERSION ...)

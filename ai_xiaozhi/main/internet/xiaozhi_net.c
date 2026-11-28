@@ -296,13 +296,13 @@ static void net_do_put(int fd, char *args)
     char full[220];
     net_full_path(full, sizeof(full), path);
 
-    /* 自动建一级父目录（UPLOAD/xx.bin → /sdcard/UPLOAD） */
+    /* 自动建父目录（逐级）：xiaozhi/upload/xx.bin → /sdcard/xiaozhi/upload */
     char dir[220];
     snprintf(dir, sizeof(dir), "%s", full);
     char *slash = strrchr(dir, '/');
     if (slash != NULL && slash != dir) {
         *slash = '\0';
-        (void)xiaozhi_sdcard_ensure_dir(dir);
+        (void)xiaozhi_sdcard_ensure_path(dir);
     }
 
     FILE *fp = (off > 0) ? fopen(full, "r+b") : fopen(full, "wb");

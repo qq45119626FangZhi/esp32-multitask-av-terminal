@@ -15,7 +15,7 @@
  *   2. 切片：单个文件最长 XIAOZHI_REC_SLICE_MS（默认 3 分钟，与需求一致），
  *      到点关闭当前文件再开新文件，避免 FAT 大文件写坏后全丢。
  *   3. 循环覆盖：开新片前检查剩余空间，低于保留水位就调 xiaozhi_sdcard_reclaim()
- *      从 DCIM 里删最旧的文件（只动 DCIM，不碰 LOG/CONFIG）。
+ *      删 xiaozhi/record 与 xiaozhi/door 里最旧的文件（不碰 log/config/ota/upload）。
  *   4. 卡满保护：回收后仍低于 XIAOZHI_REC_MIN_FREE_BYTES 时暂停写盘（状态 NO_SPACE），
  *      每 XIAOZHI_REC_RETRY_MS 重试，期间画面/语音完全不受影响。
  *   5. 异常掉盘降级：任何 fopen/fwrite/fsync 失败都立即关文件 → 卸载 SD
@@ -28,9 +28,9 @@
  *     录完立即 deinit 归还 PSRAM（s_cam_owned）。
  *
  * 目录与命名（与 xiaozhi_sdcard.h 的约定一致）
- *   /sdcard/DCIM/<YYYY-MM-DD>/REC_YYYYMMDD_HHMMSS.avi     连续录像
- *   /sdcard/DCIM/<YYYY-MM-DD>/EVT_YYYYMMDD_HHMMSS.avi     门铃事件录像（沿用事件 ID）
- *   未授时（SNTP 未成功）落 /sdcard/DCIM/BOOT/REC_BOOT_<开机秒>.avi
+ *   /sdcard/xiaozhi/record/<YYYY-MM-DD>/REC_YYYYMMDD_HHMMSS.avi   连续录像
+ *   /sdcard/xiaozhi/door/<YYYY-MM-DD>/EVT_YYYYMMDD_HHMMSS.avi     门铃事件录像（沿用事件 ID）
+ *   未授时（SNTP 未成功）落 <record|door>/BOOT/REC_BOOT_<开机秒>.avi
  *
  * 全部实现由 XIAOZHI_REC_ENABLE 控制，=0 时为空实现（不建任务、不申请缓冲），
  * 不影响既有语音/预览/门铃链路。

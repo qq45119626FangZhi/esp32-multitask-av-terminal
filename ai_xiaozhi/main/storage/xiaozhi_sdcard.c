@@ -52,8 +52,7 @@
 #define XIAOZHI_SD_SELFTEST_BYTES (512 * 1024)
 #define XIAOZHI_SD_SELFTEST_CHUNK 4096
 
-/* DCIM 目录（循环覆盖只在这个目录内删文件，绝不碰 LOG/CONFIG） */
-#define XIAOZHI_SD_DCIM_DIR XIAOZHI_SD_MOUNT_POINT "/DCIM"
+/* 目录树宏统一在 xiaozhi_sdcard.h（XIAOZHI_SD_ROOT_DIR / RECORD_DIR / DOOR_DIR ...） */
 
 /* 目录/文件名缓冲 */
 #define XIAOZHI_SD_PATH_MAX 320
@@ -135,16 +134,30 @@ static esp_err_t xiaozhi_sdcard_mkdir_if_absent(const char *path)
     return ESP_FAIL;
 }
 
-/* 建好基础目录：DCIM / LOG / CONFIG */
+/* 建好本项目目录树：/sdcard/xiaozhi/{record,door,log,config,ota,upload}
+ * 顺序不能乱：mkdir 不建父目录，必须先有 xiaozhi 根再建子目录。 */
 static void xiaozhi_sdcard_prepare_dirs(void)
 {
-    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_DCIM_DIR);
-    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_MOUNT_POINT "/LOG");
-    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_MOUNT_POINT "/CONFIG");
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_ROOT_DIR);
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_RECORD_DIR);
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_DOOR_DIR);
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_LOG_DIR);
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_CONFIG_DIR);
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_OTA_DIR);
+    xiaozhi_sdcard_mkdir_if_absent(XIAOZHI_SD_UPLOAD_DIR);
+}
+
+/* 取路径里的文件名部分（不含目录） */
+static const char *xiaozhi_sdcard_basename(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return (slash != NULL) ? (slash + 1) : path;
 }
 
 /* 递归找“文件名最小”的普通文件（文件名按时间命名，字典序即时间序）。
- * 只在 DCIM 下最多递归 2 层（/DCIM/<日期>/<文件>）。*/
+ * 只比 basename：录像是 <根>/<日期>/REC_*.avi，未授时是 <根>/BOOT/REC_*.avi，
+ * 若按完整路径比较会比成“日期目录名 vs BOOT”，时间序就乱了。
+ * 每个根目录下最多递归 2 层（/<日期>/<文件>）。*/
 static bool xiaozhi_sdcard_find_oldest(const char *dir, char *out, size_t out_len, int depth)
 {
     DIR *d = opendir(dir);
@@ -153,6 +166,7 @@ static bool xiaozhi_sdcard_find_oldest(const char *dir, char *out, size_t out_le
     }
 
     bool found = false;
+    char best[XIAOZHI_SD_PATH_MAX] = {0};
     struct dirent *entry = NULL;
     while ((entry = readdir(d)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
@@ -171,20 +185,29 @@ static bool xiaozhi_sdcard_find_oldest(const char *dir, char *out, size_t out_le
         }
 
         if (S_ISDIR(st.st_mode)) {
-            if (depth < 2 && xiaozhi_sdcard_find_oldest(path, out, out_len, depth + 1)) {
+            if (depth >= 2) {
+                continue;
+            }
+            char sub[XIAOZHI_SD_PATH_MAX];
+            if (xiaozhi_sdcard_find_oldest(path, sub, sizeof(sub), depth + 1) &&
+                (!found || strcmp(xiaozhi_sdcard_basename(sub), xiaozhi_sdcard_basename(best)) < 0)) {
+                snprintf(best, sizeof(best), "%s", sub);
                 found = true;
             }
             continue;
         }
 
-        if (!found || strcmp(path, out) < 0) {
-            strncpy(out, path, out_len - 1);
-            out[out_len - 1] = '\0';
+        if (!found || strcmp(entry->d_name, xiaozhi_sdcard_basename(best)) < 0) {
+            snprintf(best, sizeof(best), "%s", path);
             found = true;
         }
     }
 
     closedir(d);
+    if (found) {
+        strncpy(out, best, out_len - 1);
+        out[out_len - 1] = '\0';
+    }
     return found;
 }
 
@@ -294,8 +317,8 @@ esp_err_t xiaozhi_sdcard_mount(void)
     uint64_t total = 0;
     uint64_t free_bytes = 0;
     if (xiaozhi_sdcard_stat(&total, &free_bytes)) {
-        ESP_LOGI(TAG, "SD mounted at %s: total=%llu MB free=%llu MB, clock=%d kHz%s", XIAOZHI_SD_MOUNT_POINT,
-                 (unsigned long long)(total / (1024 * 1024)), (unsigned long long)(free_bytes / (1024 * 1024)),
+        ESP_LOGI(TAG, "SD mounted at %s: total=%u MB free=%u MB, clock=%d kHz%s", XIAOZHI_SD_MOUNT_POINT,
+                 (unsigned)(total / (1024 * 1024)), (unsigned)(free_bytes / (1024 * 1024)),
                  freq_khz, (s_freq_step > 0) ? " (fallback clock)" : "");
         s_cached_total = total;
         s_cached_free = free_bytes;
@@ -395,6 +418,47 @@ esp_err_t xiaozhi_sdcard_ensure_dir(const char *path)
     return xiaozhi_sdcard_mkdir_if_absent(path);
 }
 
+esp_err_t xiaozhi_sdcard_ensure_path(const char *rel)
+{
+    if (!s_mounted || rel == NULL || rel[0] == '\0') {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 允许调用方传 "xiaozhi/upload/a" 或 "/sdcard/xiaozhi/upload/a"：
+     * 带前导 / 时先跳过；带挂载点前缀时去掉，避免拼成 /sdcard//sdcard/... */
+    const char *tail = rel;
+    while (*tail == '/') {
+        tail++;
+    }
+    const size_t mount_len = strlen(XIAOZHI_SD_MOUNT_POINT);
+    if (strncmp(tail, XIAOZHI_SD_MOUNT_POINT, mount_len) == 0 && tail[mount_len] == '/') {
+        tail += mount_len;
+        while (*tail == '/') {
+            tail++;
+        }
+    }
+
+    char path[XIAOZHI_SD_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", XIAOZHI_SD_MOUNT_POINT, tail);
+    if (n <= 0 || n >= (int)sizeof(path)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 逐级建：遇到每个 '/' 就把前缀截断建一次，最后再建完整路径 */
+    for (char *p = path + mount_len + 1; *p != '\0'; p++) {
+        if (*p != '/') {
+            continue;
+        }
+        *p = '\0';
+        esp_err_t err = xiaozhi_sdcard_mkdir_if_absent(path);
+        *p = '/';
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    return xiaozhi_sdcard_mkdir_if_absent(path);
+}
+
 void xiaozhi_sdcard_set_auto_recover(bool enable)
 {
     s_auto_recover = enable;
@@ -421,10 +485,17 @@ esp_err_t xiaozhi_sdcard_reclaim(uint64_t keep_free_bytes)
 
     int deleted = 0;
     char oldest[XIAOZHI_SD_PATH_MAX];
+    /* 只碰这两个目录：先回收监控录像（占空间大头），record 删空了再动门铃事件；
+     * log/config/ota/upload 绝不参与自动清理 */
+    static const char *const reclaim_roots[] = {XIAOZHI_SD_RECORD_DIR, XIAOZHI_SD_DOOR_DIR};
     while (free_bytes < keep_free_bytes) {
-        if (!xiaozhi_sdcard_find_oldest(XIAOZHI_SD_DCIM_DIR, oldest, sizeof(oldest), 0)) {
-            ESP_LOGW(TAG, "reclaim: no more file to delete, free=%llu MB",
-                     (unsigned long long)(free_bytes / (1024 * 1024)));
+        bool found = false;
+        for (size_t i = 0; (i < sizeof(reclaim_roots) / sizeof(reclaim_roots[0])) && !found; i++) {
+            found = xiaozhi_sdcard_find_oldest(reclaim_roots[i], oldest, sizeof(oldest), 0);
+        }
+        if (!found) {
+            ESP_LOGW(TAG, "reclaim: no more file to delete, free=%u MB",
+                     (unsigned)(free_bytes / (1024 * 1024)));
             break;
         }
         if (remove(oldest) != 0) {
@@ -438,9 +509,9 @@ esp_err_t xiaozhi_sdcard_reclaim(uint64_t keep_free_bytes)
         }
     }
 
-    ESP_LOGI(TAG, "reclaim done: deleted=%d free=%llu MB (keep >= %llu MB)", deleted,
-             (unsigned long long)(free_bytes / (1024 * 1024)),
-             (unsigned long long)(keep_free_bytes / (1024 * 1024)));
+    ESP_LOGI(TAG, "reclaim done: deleted=%d free=%u MB (keep >= %u MB)", deleted,
+             (unsigned)(free_bytes / (1024 * 1024)),
+             (unsigned)(keep_free_bytes / (1024 * 1024)));
     return ESP_OK;
 }
 
@@ -498,8 +569,8 @@ esp_err_t xiaozhi_sdcard_selftest(void)
         uint32_t kbps = (uint32_t)(((uint64_t)written * 1000ULL) / (uint64_t)us);
         /* 定点整数代替 %.2f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
         uint32_t mbps_x100 = (uint32_t)(((uint64_t)kbps * 100ULL) / 1024ULL);
-        ESP_LOGI(TAG, "write test: %u KB in %lld ms => %u KB/s (%u.%02u MB/s)", (unsigned)(written / 1024),
-                 (long long)(us / 1000), (unsigned)kbps, (unsigned)(mbps_x100 / 100U),
+        ESP_LOGI(TAG, "write test: %u KB in %u ms => %u KB/s (%u.%02u MB/s)", (unsigned)(written / 1024),
+                 (unsigned)(us / 1000), (unsigned)kbps, (unsigned)(mbps_x100 / 100U),
                  (unsigned)(mbps_x100 % 100U));
         if (kbps < 800) {
             ESP_LOGW(TAG, "write speed below 800 KB/s baseline, card may be slow or bus unstable");
@@ -643,6 +714,11 @@ uint64_t xiaozhi_sdcard_total_bytes_cached(void)
 esp_err_t xiaozhi_sdcard_ensure_dir(const char *path)
 {
     (void)path;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+esp_err_t xiaozhi_sdcard_ensure_path(const char *rel)
+{
+    (void)rel;
     return ESP_ERR_NOT_SUPPORTED;
 }
 esp_err_t xiaozhi_sdcard_reclaim(uint64_t keep_free_bytes)

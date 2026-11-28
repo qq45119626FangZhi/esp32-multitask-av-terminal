@@ -6,13 +6,15 @@
 
 #include "esp_err.h"
 
+#include "xiaozhi_sdcard.h" /* SD 目录宏统一在 xiaozhi_sdcard.h */
+
 /* ==========================================================================
  * OTA 固件升级（双槽 ota_0 / ota_1 + otadata）
  *
  * 两个入口（共用同一套"写 flash"逻辑，只是数据源不同）：
  *   1. 手机推送：HTTP POST /api/ota/upload → 边收边写 flash，
- *      同时把包存一份到 /sdcard/OTA/（Q2 需求：列表里能再点它重装/回退）
- *   2. SD 卡安装：HTTP POST /api/ota/apply?path=OTA/xxx.bin
+ *      同时把包存一份到 /sdcard/xiaozhi/ota/（Q2 需求：列表里能再点它重装/回退）
+ *   2. SD 卡安装：HTTP POST /api/ota/apply?path=xiaozhi/ota/xxx.bin
  *      → 从 SD 读 4 KB 分块写 flash（设备端"已有升级包"的列表就靠这个）
  *
  * 关键约束（详见 main/doc/OTA.md）：
@@ -27,9 +29,9 @@
 /* 总开关（0 = 所有接口退化为"未启用"，不影响其它功能） */
 #define XIAOZHI_OTA_ENABLE 1
 
-/* 升级包目录（SD 卡 VFS 路径与相对路径） */
-#define XIAOZHI_OTA_DIR      "/sdcard/OTA"
-#define XIAOZHI_OTA_DIR_REL  "OTA"
+/* 升级包目录（SD 卡 VFS 路径与相对路径），统一由 xiaozhi_sdcard.h 定义 */
+#define XIAOZHI_OTA_DIR      XIAOZHI_SD_OTA_DIR
+#define XIAOZHI_OTA_DIR_REL  XIAOZHI_SD_OTA_DIR_REL
 
 /* 镜像校验失败/写失败后的重启延迟（留给 App 收到 JSON 响应） */
 #define XIAOZHI_OTA_REBOOT_DELAY_MS 1500
@@ -66,7 +68,7 @@ typedef struct {
 } xiaozhi_ota_pkg_t;
 
 /* 启动时调用一次（在 xiaozhi_sdcard_init() 之后、xiaozhi_http_init() 之前）：
- * 打印运行槽/版本/目标槽信息，创建 /sdcard/OTA 目录，初始化互斥量。 */
+ * 打印运行槽/版本/目标槽信息，创建 /sdcard/xiaozhi/ota 目录，初始化互斥量。 */
 void xiaozhi_ota_init(void);
 
 /* 新固件启动流程末尾调用：取消回滚（未开启回滚保护时为空操作）。 */
@@ -96,7 +98,7 @@ uint8_t *xiaozhi_ota_chunk_buf(void);
 size_t xiaozhi_ota_chunk_size(void);
 
 /* 开始接收。name = 文件名（会做 basename/后缀清洗），total = Content-Length，
- * save_to_sd = 是否同时存一份到 /sdcard/OTA/。total=0 表示未知（不判大小）。 */
+ * save_to_sd = 是否同时存一份到 /sdcard/xiaozhi/ota/。total=0 表示未知（不判大小）。 */
 esp_err_t xiaozhi_ota_upload_begin(const char *name, uint32_t total, bool save_to_sd);
 
 /* 写入一段数据（内部按需 esp_ota_write + fwrite 落卡，并刷新进度） */
@@ -110,7 +112,7 @@ void xiaozhi_ota_upload_abort(void);
 
 /* ---------------- 入口 2：SD 卡安装（建议在独立任务里调用） ---------------- */
 
-/* rel_path 形如 "OTA/xxx.bin"（相对 /sdcard）或 "/sdcard/OTA/xxx.bin"。
+/* rel_path 形如 "xiaozhi/ota/xxx.bin"（相对 /sdcard）或 "/sdcard/xiaozhi/ota/xxx.bin"。
  * 本函数阻塞到安装结束（3.9 MB 约 15~30 s），成功后自动计划重启。 */
 esp_err_t xiaozhi_ota_apply_path(const char *rel_path);
 
@@ -120,7 +122,7 @@ esp_err_t xiaozhi_ota_apply_async(const char *rel_path);
 
 /* ---------------- 列表 / 重启 ---------------- */
 
-/* 扫描 /sdcard/OTA 目录下的 .bin（按文件名排序），返回实际条数（0~max） */
+/* 扫描 /sdcard/xiaozhi/ota 目录下的 .bin（按文件名排序），返回实际条数（0~max） */
 int xiaozhi_ota_list(xiaozhi_ota_pkg_t *out, int max);
 
 /* delay_ms 后重启（用 esp_timer 一次性回调，先让 HTTP 响应发出去） */

@@ -459,23 +459,25 @@ static esp_err_t avi_close(rec_avi_t *a)
 /* 文件命名                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/* 生成目录 + 文件路径：/sdcard/DCIM/<日期>/<文件名主体>.avi
- *   连续录像：REC_<YYYYMMDD_HHMMSS>.avi
- *   事件录像：直接沿用门铃事件 ID（EVT_<YYYYMMDD_HHMMSS>.avi），不再拼时间戳
- * 未授时落 /sdcard/DCIM/BOOT/，绝不写 1970 的假时间 */
+/* 生成目录 + 文件路径：<record|door>/<日期>/<文件名主体>.avi
+ *   连续录像：/sdcard/xiaozhi/record/<日期>/REC_<YYYYMMDD_HHMMSS>.avi
+ *   事件录像：/sdcard/xiaozhi/door/<日期>/EVT_<YYYYMMDD_HHMMSS>.avi（沿用门铃事件 ID）
+ * 未授时落 .../<root>/BOOT/，绝不写 1970 的假时间 */
 static void rec_build_path(char *dir, size_t dir_len, char *path, size_t path_len)
 {
     char base[64];
     time_t now = time(NULL);
     struct tm tm_now;
     bool synced = (now >= 1700000000) && (localtime_r(&now, &tm_now) != NULL);
+    /* 监控连续录像进 record/，门铃事件录像进 door/（循环覆盖只清这两个目录） */
+    const char *root = s_event ? XIAOZHI_SD_DOOR_DIR : XIAOZHI_SD_RECORD_DIR;
 
     if (synced) {
         char day[16];
         strftime(day, sizeof(day), "%Y-%m-%d", &tm_now);
-        snprintf(dir, dir_len, "%s/DCIM/%s", XIAOZHI_SD_MOUNT_POINT, day);
+        snprintf(dir, dir_len, "%s/%s", root, day);
     } else {
-        snprintf(dir, dir_len, "%s/DCIM/BOOT", XIAOZHI_SD_MOUNT_POINT);
+        snprintf(dir, dir_len, "%s/BOOT", root);
     }
 
     if (s_base_from_id) {
@@ -629,22 +631,22 @@ static void rec_try_open(void)
         return;
     }
 
-    /* 卡满保护：先循环删除 DCIM 里最旧的文件 */
+    /* 卡满保护：先循环删除 xiaozhi/record 与 xiaozhi/door 里最旧的文件 */
     /* 循环覆盖：每次开新片前检查保留水位（不是等到卡快满才一次性大删，
      * 这样每片只需删掉 1~2 个最旧文件，写盘更平稳） */
     uint64_t keep = rec_keep_free_target();
     uint64_t free_bytes = xiaozhi_sdcard_free_bytes();
     if (free_bytes < keep) {
-        ESP_LOGW(TAG, "free %llu KB < keep %llu KB, delete oldest in DCIM",
-                 (unsigned long long)(free_bytes / 1024), (unsigned long long)(keep / 1024));
+        ESP_LOGW(TAG, "free %u KB < keep %u KB, reclaim record/door",
+                 (unsigned)(free_bytes / 1024), (unsigned)(keep / 1024));
         (void)xiaozhi_sdcard_reclaim(keep);
         free_bytes = xiaozhi_sdcard_free_bytes();
         if (free_bytes < XIAOZHI_REC_MIN_FREE_BYTES) {
             rec_set_reason("card full");
             s_state = XIAOZHI_REC_STATE_NO_SPACE;
             s_retry_at_us = esp_timer_get_time() + (int64_t)XIAOZHI_REC_RETRY_MS * 1000;
-            ESP_LOGW(TAG, "still only %llu KB free, recording paused",
-                     (unsigned long long)(free_bytes / 1024));
+            ESP_LOGW(TAG, "still only %u KB free, recording paused",
+                     (unsigned)(free_bytes / 1024));
             return;
         }
     }
@@ -653,7 +655,8 @@ static void rec_try_open(void)
     char path[176];
     rec_build_path(dir, sizeof(dir), path, sizeof(path));
 
-    if (xiaozhi_sdcard_ensure_dir(dir) != ESP_OK) {
+    /* 逐级建：<record|door>/<日期> 两级一次建出来 */
+    if (xiaozhi_sdcard_ensure_path(dir) != ESP_OK) {
         rec_degrade("mkdir failed");
         return;
     }
@@ -749,8 +752,8 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
             s_fps = (float)s_win_frames * 1000000.0f / (float)win_us;
             /* 定点整数代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
             unsigned fps10 = (unsigned)(s_fps * 10.0f + 0.5f);
-            ESP_LOGI(TAG, "%u.%u fps, session %u files / %llu KB / drop %u", fps10 / 10U, fps10 % 10U,
-                     (unsigned)s_session_files, (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped);
+            ESP_LOGI(TAG, "%u.%u fps, session %u files / %u KB / drop %u", fps10 / 10U, fps10 % 10U,
+                     (unsigned)s_session_files, (unsigned)(s_session_bytes / 1024), (unsigned)s_dropped);
             s_win_start_us = now;
             s_win_frames = 0;
         }
@@ -819,8 +822,8 @@ static void rec_task(void *arg)
 
         /* 2. 事件录像到点：关文件、释放摄像头 */
         if (s_event && s_deadline_us > 0 && now >= s_deadline_us) {
-            ESP_LOGI(TAG, "event record finished (%u files, %llu KB)", (unsigned)s_session_files,
-                     (unsigned long long)(s_session_bytes / 1024));
+            ESP_LOGI(TAG, "event record finished (%u files, %u KB)", (unsigned)s_session_files,
+                     (unsigned)(s_session_bytes / 1024));
             if (s_file_open) {
                 rec_close_file();
             }
@@ -1008,9 +1011,9 @@ esp_err_t xiaozhi_recorder_init(void)
 #endif
 
     s_inited = true;
-    ESP_LOGI(TAG, "init ok: %d/%d frame buffers, continuous=%d, event=%d, slice=%u ms, keep-free=%llu MB",
+    ESP_LOGI(TAG, "init ok: %d/%d frame buffers, continuous=%d, event=%d, slice=%u ms, keep-free=%u MB",
              pool_ok, XIAOZHI_REC_POOL_FRAMES, XIAOZHI_REC_MONITOR_CONTINUOUS, XIAOZHI_REC_EVENT_ENABLE,
-             (unsigned)XIAOZHI_REC_SLICE_MS, (unsigned long long)(XIAOZHI_REC_KEEP_FREE_BYTES / (1024 * 1024)));
+             (unsigned)XIAOZHI_REC_SLICE_MS, (unsigned)(XIAOZHI_REC_KEEP_FREE_BYTES / (1024 * 1024)));
     return ESP_OK;
 }
 
@@ -1140,8 +1143,8 @@ void xiaozhi_recorder_stop(void)
 
     /* 定点整数代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
     unsigned last_fps10 = (unsigned)(s_fps * 10.0f + 0.5f);
-    ESP_LOGI(TAG, "record stop: %u files, %llu KB, %u dropped, last fps %u.%u", (unsigned)s_session_files,
-             (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped, last_fps10 / 10U,
+    ESP_LOGI(TAG, "record stop: %u files, %u KB, %u dropped, last fps %u.%u", (unsigned)s_session_files,
+             (unsigned)(s_session_bytes / 1024), (unsigned)s_dropped, last_fps10 / 10U,
              last_fps10 % 10U);
     s_state = XIAOZHI_REC_STATE_IDLE;
     s_session_files = 0;

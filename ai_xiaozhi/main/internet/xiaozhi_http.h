@@ -5,11 +5,13 @@
 
 #include "esp_err.h"
 
+#include "xiaozhi_sdcard.h" /* SD 目录宏统一在 xiaozhi_sdcard.h */
+
 /* ==========================================================================
  * M6 局域网 Web（esp_http_server）
  *   手机/电脑浏览器直接访问板子的 IP，即可：
  *     GET /                  首页：当前模式、录像状态、SD 容量 + 实时预览 + 目录入口
- *     GET /list?dir=DCIM/..  浏览 SD 卡目录（DCIM / LOG / CONFIG）
+ *     GET /list?dir=..       浏览 SD 卡目录（xiaozhi/record、xiaozhi/door、xiaozhi/log …）
  *     GET /download?path=..  下载文件（录像 .avi / 抓拍 .jpg / 事件日志 .csv）
  *     POST /api/upload?path=..  上传文件到 SD（上位机 → 下位机，请求体即原始字节）
  *     GET /stream            MJPEG 实时预览（multipart/x-mixed-replace，≥10fps）
@@ -67,8 +69,8 @@
 /* 上传分块大小（上位机 → 设备写 SD） */
 #define XIAOZHI_HTTP_RX_CHUNK        (16 * 1024)
 
-/* 上传默认目录（/sdcard/UPLOAD），首次上传时自动创建 */
-#define XIAOZHI_HTTP_UPLOAD_DIR      "UPLOAD"
+/* 上传默认目录（/sdcard/xiaozhi/upload，相对挂载点），首次上传时自动创建 */
+#define XIAOZHI_HTTP_UPLOAD_DIR      XIAOZHI_SD_UPLOAD_DIR_REL
 
 /* MJPEG 发送任务：core0（栈与优先级统一见 xiaozhi_common.h 的
  * xiaozhi_task_stack_t / xiaozhi_task_prio_t，栈由 xiaozhi_task_create 放 PSRAM） */

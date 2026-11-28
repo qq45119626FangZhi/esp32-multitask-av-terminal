@@ -82,13 +82,13 @@ static const char *HTML_TAIL = "</body></html>";
 static const char *HTML_UPLOAD =
     "<h4>文件上传（上位机 → SD 卡）</h4><div class=\"card\">"
     "<input type=\"file\" id=\"upf\">"
-    "<button class=\"btn\" onclick=\"xzUp()\">上传到 /sdcard/UPLOAD/</button>"
+    "<button class=\"btn\" onclick=\"xzUp()\">上传到 /sdcard/" XIAOZHI_SD_UPLOAD_DIR_REL "/</button>"
     "<div class=\"hint\" id=\"upm\">可传 .bin / .avi / .jpg 等任意文件，边收边写卡。</div>"
     "<script>function xzUp(){var f=document.getElementById('upf').files[0];"
     "var m=document.getElementById('upm');"
     "if(!f){m.textContent='请先选择文件';return;}"
     "var x=new XMLHttpRequest();"
-    "x.open('POST','/api/upload?path=UPLOAD/'+encodeURIComponent(f.name)+'&mkdir=1');"
+    "x.open('POST','/api/upload?path=" XIAOZHI_SD_UPLOAD_DIR_REL "/'+encodeURIComponent(f.name)+'&mkdir=1');"
     "x.upload.onprogress=function(e){if(e.lengthComputable){m.textContent='上传中 '"
     "+(e.loaded/1048576).toFixed(1)+' / '+(e.total/1048576).toFixed(1)+' MB';}};"
     "x.onload=function(){m.textContent=x.responseText;};"
@@ -426,7 +426,7 @@ static esp_err_t index_handler(httpd_req_t *req)
         return err;
     }
 
-    /* 上位机/手机上传（写到 /sdcard/UPLOAD/） */
+    /* 上位机/手机上传（写到 /sdcard/xiaozhi/upload/） */
     err = httpd_resp_send_chunk(req, HTML_UPLOAD, strlen(HTML_UPLOAD));
     if (err != ESP_OK) {
         return err;
@@ -906,8 +906,8 @@ static esp_err_t mode_handler(httpd_req_t *req)
 
 /* ==========================================================================
  * OTA 固件升级接口（实现在 main/ota/xiaozhi_ota.c）
- *   GET  /api/ota/list               列 /sdcard/OTA 下的 .bin（含镜像里的版本号）
- *   POST /api/ota/apply?path=OTA/x.bin  用 SD 上的包安装（阻塞到写完并重启）
+ *   GET  /api/ota/list               列 /sdcard/xiaozhi/ota 下的 .bin（含镜像里的版本号）
+ *   POST /api/ota/apply?path=xiaozhi/ota/x.bin  用 SD 上的包安装（阻塞到写完并重启）
  *   POST /api/ota/upload?name=x.bin&save=1  手机推包：边收边写 flash，同时落卡
  *   GET  /api/ota/status             进度/状态
  *   POST /api/ota/reboot             手动重启
@@ -1228,7 +1228,7 @@ static esp_err_t ota_reboot_handler(httpd_req_t *req)
 
 /* ---------------- 文件上传（上位机 → SD 卡） ---------------- */
 
-/* POST /api/upload?path=UPLOAD/xxx.bin[&mkdir=1]
+/* POST /api/upload?path=xiaozhi/upload/xxx.bin[&mkdir=1]
  *   请求体 = 文件原始字节，长度必须由 Content-Length 给出。
  *   不支持 Transfer-Encoding: chunked（curl -T / XHR / fetch 默认都带长度，
  *   与 /api/ota/upload 的行为保持一致）。边收边写 SD，16KB 一块，不整文件入内存。
@@ -1269,16 +1269,15 @@ static esp_err_t upload_handler(httpd_req_t *req)
         return http_ota_json(req, "400 Bad Request", "{\"ok\":false,\"err\":\"非法 path\"}");
     }
 
-    /* 建父目录：UPLOAD 目录无条件建；带 mkdir=1 时一级父目录也建出来 */
+    /* 建父目录：默认上传目录无条件建；带 mkdir=1 时父路径逐级建出来
+     * （逐级很重要：xiaozhi/upload/a/b.bin 的父目录有两级，mkdir 不建父目录） */
     char dir[200];
     snprintf(dir, sizeof(dir), "%s", rel);
     char *slash = strrchr(dir, '/');
     if (slash != NULL) {
         *slash = '\0';
         if (dir[0] != '\0' && (mkdir || strcmp(dir, XIAOZHI_HTTP_UPLOAD_DIR) == 0)) {
-            char dir_full[240];
-            http_full_path(dir_full, sizeof(dir_full), dir);
-            (void)xiaozhi_sdcard_ensure_dir(dir_full);
+            (void)xiaozhi_sdcard_ensure_path(dir);
         }
     }
 

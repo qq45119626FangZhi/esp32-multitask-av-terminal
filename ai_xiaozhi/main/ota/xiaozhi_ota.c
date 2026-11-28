@@ -458,7 +458,7 @@ esp_err_t xiaozhi_ota_upload_begin(const char *name, uint32_t total, bool save_t
     ota_unlock();
     s_last_pct = -1;
 
-    /* 落卡副本：Q2 需求 —— 手机推的包同时存到 /sdcard/OTA/，之后可在列表里再次点击安装 */
+    /* 落卡副本：Q2 需求 —— 手机推的包同时存到 /sdcard/xiaozhi/ota/，之后可在列表里再次点击安装 */
     s_sd_err = 0;
     s_sd_path[0] = '\0';
     if (save_to_sd) {
