@@ -778,3 +778,75 @@ N6 (Emoji 32px)  ← 收益最大，但需要你确认 UI 可以接受
 ```
 
 按 N2/N3/N5 做完，预计 bin 约 3.34~3.36 MiB，OTA 剩余约 640~660KB；若再加 N6，可到约 3.15 MiB、剩余约 850KB。
+
+---
+
+## 18. P0：esp-dl 编译期算子裁剪（2026-11-28 实施）
+
+### 18.1 结果
+
+| 指标 | 裁剪前 | 裁剪后 | 变化 |
+|---|---:|---:|---:|
+| app bin | 3,379,424 | **2,638,256** | **-741,168（-21.9%）** |
+| OTA 槽剩余（3,997,696） | 618,272 | **1,360,464（1.30 MiB）** | +742,192 |
+| `libespressif__esp-dl.a` | 795,279 | **64,313** | -730,966 |
+| 分区占用率 | 约 85% | 约 66% | -19 pt |
+
+远超原估的 -300~600 KB，是本次优化里单项收益最大的一项。
+
+### 18.2 归因（为什么这 795 KB 全是垃圾）
+
+用 `idf_size.py --archives` + 链接 map 的 “Archive member included to satisfy reference by file” 段追出来的完整链条：
+
+```
+libesp_audio_front_end.a(esp_afe_sr_1mic.c.obj)  esp_wn_handle_from_name
+  └─ libwakenet.a(esp_wn_models.c.obj)          ← 唤醒词模型总表
+       ├─ wakenet9l_quantized.c.obj             ← 实际使用（走 esp-sr 自带 dl_lib）
+       └─ wakenetx.cpp.obj                      ← wakenet10 驱动（死代码）
+            └─ dl::Model::Model() / minimize()  in dl_model_base.cpp
+                 └─ ModuleCreator::register_dl_modules()
+                      └─ dl_module_creator.cpp.obj（187 KB，77 个算子注册表）
+                           └─ 各算子 module → dl/base/dl_base_*.cpp
+                                └─ dl/base/isa/tie728/*_conv2d.S（约 435 KB 汇编核）
+```
+
+关键事实：
+
+- 启用的是 `CONFIG_SR_WN_WN9_XIAOMINGTONGXUE_TTS2`，驱动 `wakenet9l_quantized.c.obj` 只用 `dl_nn_*` / `dl_conv_queue_*` / `dl_softmax_step`（esp-sr 自带 `libdl_lib.a` 的引擎），**不构造 `dl::Model`，也不创建任何 `dl::module`**。
+- 唯一引用 `dl::Model` 的是 `wakenetx.cpp.obj`（wakenet10 驱动），它被 `esp_wn_models.c.obj` 的模型总表无条件带进来，属于运行时永不执行的死代码。
+- 也就是说 esp-dl 的 NN 模块体系 + 全套 conv 汇编核在固件里纯属陪跑。
+
+### 18.3 做法
+
+esp-dl 3.3.13 自带按需编译机制（`cmake/compile_register.cmake` + `spec/ops.yml` + `cmake/compile_finalize.py`）：不给 req 文件时 `DL_COMPILE_ALL=1`（77 个算子全编）；给了之后只编/只链 req 里列出的算子。
+
+新增两个文件/改动：
+
+1. `main/esp-dl.compile_req.yml`：只列链接期真正被引用的算子 —— `GRU`（提供 `dl::base::dotprod`，被 wakenet 特征/触发代码调用）和 `RequantizeLinear`（提供 `dl::base::requantize_linear<>`，被 `dl::TensorBase::assign` 的反量化路径引用）。
+2. `main/CMakeLists.txt`：`idf_component_register()` 之后调 `esp_dl_compile_add_yml()` 注册该文件。
+
+踩坑：第一次只写 `GRU` 时链接报 `undefined reference to dl::base::get_requantize_operation_args` / `requantize_linear<...>` 共 6 个符号 —— 来自 `dl_tensor_base.cpp.obj`（始终编译），补 `RequantizeLinear` 后通过。`dl_tie728_memset.S` 在 `dl/tool/isa/tie728/`（`src_dirs` 常编）不受影响。
+
+裁剪后仍保留、且必须保留的：`dl::tool::*`、`dl::TensorBase`、`dl::audio::*`（Fbank/speech_features）、`dl::base::dotprod`、`fbs::*`、`dl_module_base`。固件里剩下的 `dl_*conv2d*` 符号全部来自 esp-sr 的 `libdl_lib.a`，不是 esp-dl 的 tie728 核。
+
+### 18.4 维护约定（重要）
+
+`main/esp-dl.compile_req.yml` 里的 `ops` 就是 esp-dl 的“白名单”。**以后一旦改用/新增 ESP-DL flatbuffer 模型（例如换 wakenet10、加人脸/自训模型），必须把该模型用到的 `op_type` 追加进去**，否则模型加载时会报：
+
+```
+E dl::Model: Do not support xxx, please implement and register it first.
+```
+
+可用 `op_type` 见 `managed_components/espressif__esp-dl/spec/ops.yml`。只做 wakenet9 语音唤醒时无需改动。
+
+### 18.5 后续体积构成（新的 Top）
+
+| 组件/库 | 裁剪后 |
+|---|---:|
+| `lib78__xiaozhi-fonts.a` | 530,965 |
+| `liblvgl__lvgl.a` | 295,211 |
+| `libdl_lib.a`（esp-sr 自带引擎） | 180,137 |
+| `libesp_audio_codec.a` | 172,354 |
+| `libespressif__esp-dl.a` | 64,313 |
+
+esp-dl 已从第一位掉到第五位，接下来的杠杆变成字体（N6/N7）和 LVGL 细项（N2）。
