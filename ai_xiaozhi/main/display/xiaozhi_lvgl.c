@@ -8,6 +8,9 @@
 
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
+#include "esp_image_format.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 
 /* 默认显示界面 */
 void xiaozhi_lvgl_show_init(void);
@@ -468,7 +471,7 @@ void xiaozhi_lvgl_show_init(void)
     // 设置字体
     lv_obj_set_style_text_font(title_label, &font_puhui_14_1, 0);
     // 设置label的文本（默认进入语音模式，标题与 appmode 的语音模式标题一致）
-    lv_label_set_text(title_label, "AI小智｜语音");
+    lv_label_set_text(title_label, "AI监控｜语音");
     // 标题靠左，时间/WiFi 标识靠右，共用 320x30 的标题条，互不遮挡
     lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 6, 0);
 
@@ -515,7 +518,7 @@ void xiaozhi_lvgl_show_init(void)
     lv_obj_set_style_text_align(text_label, LV_TEXT_ALIGN_CENTER, 0);
     // 设置字体
     lv_obj_set_style_text_font(text_label, &font_puhui_14_1, 0);
-    lv_label_set_text(text_label, "你好，我是小智");
+    lv_label_set_text(text_label, XIAOZHI_LVGL_WELCOME_TEXT);
     // 设置相对对齐方式
     lv_obj_align_to(text_label, emoji_label, LV_ALIGN_OUT_BOTTOM_MID, 0, 30);
 
@@ -644,6 +647,37 @@ static void xiaozhi_lvgl_detail_create(void)
     lv_obj_set_hidden(s_detail_panel, true);
 }
 
+/* 当前运行槽（ota_0/ota_1）的分区大小与空闲余量：
+ *   镜像长度 = 镜像头 + 各段（段头 + 段数据）累加，只读头信息，几次小读即可，
+ *   不需要 esp_image_verify 那样读整包，放在 UI 线程里也不会卡。 */
+static bool xiaozhi_lvgl_app_slot_usage(uint64_t *out_total, uint64_t *out_free)
+{
+    const esp_partition_t *part = esp_ota_get_running_partition();
+    if (part == NULL || out_total == NULL || out_free == NULL) {
+        return false;
+    }
+    esp_image_header_t hdr;
+    if (esp_partition_read(part, 0, &hdr, sizeof(hdr)) != ESP_OK || hdr.magic != ESP_IMAGE_HEADER_MAGIC) {
+        return false;
+    }
+    uint32_t offset = sizeof(hdr);
+    uint64_t image_len = 0;
+    for (int i = 0; i < (int)hdr.segment_count && i < 16; i++) {
+        esp_image_segment_header_t seg;
+        if (esp_partition_read(part, offset, &seg, sizeof(seg)) != ESP_OK) {
+            return false;
+        }
+        image_len = (uint64_t)offset + sizeof(seg) + seg.data_len;
+        offset = (uint32_t)image_len;
+    }
+    if (image_len == 0 || image_len > part->size) {
+        return false;
+    }
+    *out_total = part->size;
+    *out_free = (uint64_t)part->size - image_len;
+    return true;
+}
+
 /* 采集并刷新 4 行数值（调用前须已持 LVGL 锁） */
 static void xiaozhi_lvgl_detail_refresh(void)
 {
@@ -654,13 +688,19 @@ static void xiaozhi_lvgl_detail_refresh(void)
         lv_label_set_text(s_detail_val[0], s_fw_version);
     }
 
-    /* 2) Flash 总容量 */
+    /* 2) Flash：当前 OTA 槽的分区大小 / 空闲余量（分区大小 - 固件实际镜像长度）
+     *    只读镜像头与各段头（几次几字节的小读），不读整包，UI 线程不会卡 */
     if (s_detail_val[1] != NULL) {
-        uint32_t flash_size = 0;
-        if (esp_flash_get_size(NULL, &flash_size) != ESP_OK || flash_size == 0U) {
+        uint64_t part_size = 0;
+        uint64_t part_free = 0;
+        if (!xiaozhi_lvgl_app_slot_usage(&part_size, &part_free)) {
             lv_label_set_text(s_detail_val[1], "未知");
         } else {
-            xiaozhi_lvgl_detail_fmt_size(flash_size, buf, sizeof(buf));
+            char t[24];
+            char f[24];
+            xiaozhi_lvgl_detail_fmt_size(part_size, t, sizeof(t));
+            xiaozhi_lvgl_detail_fmt_size(part_free, f, sizeof(f));
+            xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
             lv_label_set_text(s_detail_val[1], buf);
         }
     }

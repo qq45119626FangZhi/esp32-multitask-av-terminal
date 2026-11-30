@@ -12,7 +12,7 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # 注意：该值会缓存在 build/CMakeCache.txt，之后不加 -D 也仍是上次的值，
 #       要回到默认 1.0.0 需再执行一次 idf.py -DXZ_OTA_VER=1.0.0 build。
 if(NOT DEFINED XZ_OTA_VER)
-    set(XZ_OTA_VER "3.0.0")
+    set(XZ_OTA_VER "5.0.0")
 endif()
 project(esp32_aixiaozhi VERSION ${XZ_OTA_VER})
 

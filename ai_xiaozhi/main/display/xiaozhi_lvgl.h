@@ -8,6 +8,11 @@
 
 void xiaozhi_lvgl_init(void);
 
+/* 首页欢迎语（语音模式默认文案 / 激活成功 / 门铃模式退出后的复位文案）。
+ * 统一放这里，避免 lvgl.c、active.c、doorbell.c 三处各写一份导致不一致。
+ * 换行符 \n 由 LVGL 标签直接解释为换行。 */
+#define XIAOZHI_LVGL_WELCOME_TEXT "你好，我是AI监控\n唤醒词：小明同学，可以语音对话"
+
 /* 公用屏幕对象（lv_screen_active() 的唯一来源，首次调用时缓存）。
  * 所有模块创建控件都应挂到它上面，不要再各自调用 lv_screen_active()——
  * 现在只有一个默认屏，两者等价；一旦将来出现第二屏（lv_screen_load），

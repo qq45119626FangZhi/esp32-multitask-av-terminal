@@ -63,6 +63,11 @@
  *   3 个槽让"采集中 / 排队中 / 应用处理中"同时存在，不会互相卡死。 */
 #define XIAOZHI_CAM_FB_COUNT         3
 
+/* 摄像头输出（应用侧取帧）帧率上限：传感器 QVGA/JPEG 实测能到 ~48~50fps，
+ * 但业务最高只要 24fps（录像），50fps 只会白白消耗 PSRAM 带宽与 CPU，
+ * 因此按 30fps 取帧，多余的帧由 cam_hal 在帧缓冲环里自然丢弃。0 = 不限速 */
+#define XIAOZHI_CAM_FPS              30
+
 /* 相机 DMA 缓冲放在哪里（决定性开关，内部 SRAM 紧张时直接决定能否初始化成功）：
  *   0 = 自动（推荐）：先看内部 RAM 是否够（16KB 连续 DMA 缓冲 + 4KB cam_task 栈），
  *       够则走内部 DMA（官方默认行为，画质/带宽最好），不够则自动改用 PSRAM DMA；

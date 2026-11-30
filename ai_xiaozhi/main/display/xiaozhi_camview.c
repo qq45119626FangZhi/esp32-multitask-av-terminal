@@ -273,6 +273,10 @@ static void camview_task(void *arg)
      * paint_gap_us 时才解码刷新；解不开/拿不到 LVGL 锁就跳过这一帧画面。 */
     const int64_t paint_gap_us = (fps > 0) ? (1000000 / fps) : 0;
     int64_t last_paint_us = 0;
+    /* 采集限速：传感器真实输出 ~50fps，业务只要 24fps，按 XIAOZHI_CAM_FPS(30) 取帧。
+     * 超出的帧不进应用，由 cam_hal 在 fb 队列里直接丢弃（不占 CPU/PSRAM 拷贝）。 */
+    const int64_t grab_gap_us = (XIAOZHI_CAM_FPS > 0) ? (1000000 / XIAOZHI_CAM_FPS) : 0;
+    int64_t next_grab_us = 0;
     uint32_t fail_count = 0;
 
     /* 每 5 s 打一行统计：区分"帧没来(grab)"、"帧来了但解不开(dec)"、"解开了但没画(show)"，
@@ -284,6 +288,23 @@ static void camview_task(void *arg)
     ESP_LOGI(TAG, "preview task start: %dx%d @ %d fps%s", dst_w, dst_h, fps, s_fullscreen ? " (fullscreen)" : "");
 
     while (s_running) {
+        /* 到点才取帧：没到就等一小段，把采集速率压在 XIAOZHI_CAM_FPS */
+        if (grab_gap_us > 0) {
+            int64_t now_us = esp_timer_get_time();
+            if (next_grab_us == 0) {
+                next_grab_us = now_us;
+            }
+            if (now_us < next_grab_us) {
+                int64_t wait_ms = (next_grab_us - now_us + 999) / 1000;
+                vTaskDelay(pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 1));
+                continue;
+            }
+            next_grab_us += grab_gap_us;
+            if (next_grab_us <= now_us) {
+                next_grab_us = now_us + grab_gap_us;
+            }
+        }
+
         camera_fb_t *fb = xiaozhi_camera_grab();
         if (fb == NULL) {
             fail_count++;

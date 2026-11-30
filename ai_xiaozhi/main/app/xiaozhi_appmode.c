@@ -30,7 +30,7 @@ typedef struct {
 /* 模式名（与 iot_desc.json / 语音口令一致） */
 static const char *s_mode_names[XIAOZHI_MODE_MAX] = {"voice", "doorbell", "monitor"};
 /* 屏幕标题（仅做状态提示，不影响语音界面其它对象） */
-static const char *s_mode_titles[XIAOZHI_MODE_MAX] = {"AI小智｜语音", "AI小智｜门铃", "AI小智｜监控"};
+static const char *s_mode_titles[XIAOZHI_MODE_MAX] = {"AI监控｜语音", "AI监控｜门铃", "AI监控｜监控"};
 /* 切换来源名（日志用） */
 static const char *s_src_names[] = {"boot", "button", "voice", "remote", "timeout"};
 

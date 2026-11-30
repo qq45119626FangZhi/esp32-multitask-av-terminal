@@ -47,7 +47,7 @@
 /* 界面提示文案 */
 #define XIAOZHI_DOORBELL_TEXT_FIRST  "有人按门铃"
 #define XIAOZHI_DOORBELL_TEXT_REPEAT "门铃再次按下"
-#define XIAOZHI_DOORBELL_TEXT_IDLE   "你好，我是小智"
+#define XIAOZHI_DOORBELL_TEXT_IDLE   XIAOZHI_LVGL_WELCOME_TEXT
 #define XIAOZHI_DOORBELL_EMOJI       "surprised"
 #define XIAOZHI_DOORBELL_EMOJI_IDLE  "neutral"
 

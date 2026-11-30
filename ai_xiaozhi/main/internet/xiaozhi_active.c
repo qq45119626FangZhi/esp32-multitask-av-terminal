@@ -235,11 +235,11 @@ void xiaozhi_active_parse_json(char *json_data)
   {
     ESP_LOGI(TAG, "设备已激活");
     xiaozhi_handle.is_activated = true;
-    // 标题由 appmode 统一维护：默认语音模式显示 "AI小智｜语音"，
+    // 标题由 appmode 统一维护：默认语音模式显示 "AI监控｜语音"，
     // 若激活期间已切到其它模式，这里也不会把标题改错
     xiaozhi_appmode_refresh_ui();
     xiaozhi_lvgl_set_emoji("happy");
-    xiaozhi_lvgl_set_text("你好,我是小智");
+    xiaozhi_lvgl_set_text((char *)XIAOZHI_LVGL_WELCOME_TEXT);
   }
   else
   {

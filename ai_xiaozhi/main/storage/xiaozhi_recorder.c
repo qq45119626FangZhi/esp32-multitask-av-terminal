@@ -135,6 +135,10 @@ static int64_t s_frame_gap_us = 1000000 / XIAOZHI_REC_FPS;
 /* 下一帧允许写盘的时刻（时间累加器，见 rec_throttle_allow） */
 static int64_t s_next_due_us = 0;
 
+/* 自取帧（门铃事件录像）下一帧允许 grab 的时刻：传感器实际 ~50fps，
+ * 业务只要 24fps，按 XIAOZHI_CAM_FPS(30) 取帧即可，多取只是白耗 DMA/PSRAM。 */
+static int64_t s_cam_next_us = 0;
+
 /* -------------------------------------------------------------------------- */
 /* 小工具                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -553,6 +557,28 @@ static bool rec_throttle_allow(void)
     return true;
 }
 
+/* 自取帧限速：到点返回 true（可以 grab），不到点返回 false（本轮回调让出 CPU） */
+static bool rec_cam_pace_allow(void)
+{
+#if XIAOZHI_CAM_FPS > 0
+    const int64_t gap = 1000000 / XIAOZHI_CAM_FPS;
+    int64_t now = esp_timer_get_time();
+    if (s_cam_next_us == 0) {
+        s_cam_next_us = now;
+    }
+    if (now < s_cam_next_us) {
+        return false;
+    }
+    s_cam_next_us += gap;
+    if (s_cam_next_us <= now) {
+        s_cam_next_us = now + gap;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
 /* camview 预览任务的帧回调：只做"节流 + 拷贝 + 入队"，绝不写盘 */
 static void rec_on_frame(const uint8_t *jpeg, size_t len, int w, int h, void *ctx)
 {
@@ -704,7 +730,8 @@ static void rec_try_open(void)
     s_slice_start_us = esp_timer_get_time();
     s_space_check_us = s_slice_start_us;
     s_last_write_us = 0;
-    s_next_due_us = 0; /* 新文件从第一帧重新排节流时刻 */
+    s_next_due_us = 0;   /* 新文件从第一帧重新排节流时刻 */
+    s_cam_next_us = 0;   /* 自取帧节拍同样重置 */
     s_file_open = true;
     s_state = XIAOZHI_REC_STATE_RECORDING;
     s_retry_at_us = 0;
@@ -854,6 +881,13 @@ static void rec_task(void *arg)
         const TickType_t rx_wait = s_cam_owned ? 0 : pdMS_TO_TICKS(50);
         bool got = (xQueueReceive(s_queue, &f, rx_wait) == pdTRUE);
         int64_t now = esp_timer_get_time();
+
+        /* 事件录像自己 grab 时按 XIAOZHI_CAM_FPS 限速：传感器能到 ~50fps，
+         * 写盘目标只有 24fps，多取的帧只是白耗 DMA 带宽。 */
+        if (s_cam_owned && s_want && !got && !rec_cam_pace_allow()) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
 
         /* 1. 未要求录像：收尾并清空残留帧 */
         if (!s_want) {

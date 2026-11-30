@@ -70,7 +70,7 @@ static TaskHandle_t s_stream_task = NULL;
 static const char *HTML_HEAD =
     "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<title>AI小智 · 局域网</title><style>"
+    "<title>AI监控 · 局域网</title><style>"
     "body{margin:0;padding:12px;background:#16181c;color:#e6e6e6;"
     "font:14px/1.6 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}"
     "a{color:#5aa9ff;text-decoration:none}a:active{opacity:.6}"
@@ -430,7 +430,7 @@ static esp_err_t index_handler(httpd_req_t *req)
 
     /* 定点整数代替 %.1f（nano printf 不支持浮点） */
     unsigned fps10 = (unsigned)(st.fps * 10.0f + 0.5f);
-    err = http_chunk_printf(req, "<h3>AI 小智 · 局域网</h3>"
+    err = http_chunk_printf(req, "<h3>AI 监控 · 局域网</h3>"
                                   "<div class=\"card\">模式 <b>%s</b> · 录像 <b>%s</b> · 文件 <b>%u</b>"
                                   " · 帧率 <b>%u.%u</b> · SD 剩余 <b>%u MB</b></div>",
                              xiaozhi_appmode_name(xiaozhi_appmode_get()), xiaozhi_recorder_state_name(st.state),
