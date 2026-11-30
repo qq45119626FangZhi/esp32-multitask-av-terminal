@@ -28,8 +28,11 @@
 #define XIAOZHI_SD_PIN_CMD 13
 #define XIAOZHI_SD_PIN_D0  15
 
-/* 1-bit 模式下的时钟：默认 20MHz（文档速率基线），需要提速改成 SDMMC_FREQ_HIGHSPEED */
-#define XIAOZHI_SD_FREQ_KHZ SDMMC_FREQ_DEFAULT
+/* 1-bit 模式下的时钟：40MHz（HIGHSPEED，S3 SDMMC 单线上限）。
+ * 2026-11-30 由 20MHz 提到 40MHz：录像提到 24fps 后写盘需要 ~0.5 MB/s 余量。
+ * DAT1~3 在原理图上 NC，无法上 4-bit；UHS-I(SDR50 及以上) S3 不支持，40MHz 即天花板。
+ * 40MHz 读不稳时下面的 XIAOZHI_SD_FREQ_FALLBACK 会自动退到 20MHz/10MHz。 */
+#define XIAOZHI_SD_FREQ_KHZ SDMMC_FREQ_HIGHSPEED
 
 /* 挂载失败自动降频重试：1 = 最高档失败后退半档，再失败退到 XIAOZHI_SD_FREQ_MIN_KHZ，
  * 成功后保持该档（下次拔卡重插会从最高档重新试）。

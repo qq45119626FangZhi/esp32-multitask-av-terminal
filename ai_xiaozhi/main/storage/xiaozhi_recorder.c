@@ -132,6 +132,9 @@ static bool s_cam_owned = false;
 /* 帧间隔（微秒） */
 static int64_t s_frame_gap_us = 1000000 / XIAOZHI_REC_FPS;
 
+/* 下一帧允许写盘的时刻（时间累加器，见 rec_throttle_allow） */
+static int64_t s_next_due_us = 0;
+
 /* -------------------------------------------------------------------------- */
 /* 小工具                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -525,6 +528,31 @@ static int rec_pool_acquire(void)
     return -1;
 }
 
+/* 帧节流：时间累加器（不是"最小间隔"）。
+ *
+ * 为什么要用累加器：摄像头实际出帧 ~25~30fps、目标 24fps 时，如果只判断
+ * "距上一帧不足 41.6ms 就丢"，采集间隔 35.7ms 会让相邻两帧正好被成对丢掉，
+ * 实际只剩 14fps。累加器按平均值排队（每帧把截止时间后移一个周期），
+ * 27 帧里只丢 3 帧，长期平均严格等于 XIAOZHI_REC_FPS。
+ *
+ * 卡顿保护：若因 fsync/写盘阻塞导致延迟超过一个周期，把截止时间重置到
+ * "现在 + 一个周期"，避免恢复后连写补帧造成码率抖动。 */
+static bool rec_throttle_allow(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (s_next_due_us == 0) {
+        s_next_due_us = now;
+    }
+    if (now < s_next_due_us) {
+        return false;
+    }
+    s_next_due_us += s_frame_gap_us;
+    if (s_next_due_us <= now) {
+        s_next_due_us = now + s_frame_gap_us;
+    }
+    return true;
+}
+
 /* camview 预览任务的帧回调：只做"节流 + 拷贝 + 入队"，绝不写盘 */
 static void rec_on_frame(const uint8_t *jpeg, size_t len, int w, int h, void *ctx)
 {
@@ -537,10 +565,10 @@ static void rec_on_frame(const uint8_t *jpeg, size_t len, int w, int h, void *ct
         return;
     }
 
-    int64_t now = esp_timer_get_time();
-    if (s_last_write_us != 0 && (now - s_last_write_us) < s_frame_gap_us) {
-        return; /* 预览 10fps → 录像 8fps，多余的帧直接丢 */
+    if (!rec_throttle_allow()) {
+        return; /* 采集快于目标帧率，多余帧直接丢 */
     }
+    int64_t now = esp_timer_get_time();
 
     int slot = rec_pool_acquire();
     if (slot < 0) {
@@ -676,6 +704,7 @@ static void rec_try_open(void)
     s_slice_start_us = esp_timer_get_time();
     s_space_check_us = s_slice_start_us;
     s_last_write_us = 0;
+    s_next_due_us = 0; /* 新文件从第一帧重新排节流时刻 */
     s_file_open = true;
     s_state = XIAOZHI_REC_STATE_RECORDING;
     s_retry_at_us = 0;
@@ -714,11 +743,10 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
 
     /* 事件录像（自己 grab）时在这里节流；监控模式由 tap 节流 */
     if (s_cam_owned) {
-        int64_t now = esp_timer_get_time();
-        if (s_last_write_us != 0 && (now - s_last_write_us) < s_frame_gap_us) {
+        if (!rec_throttle_allow()) {
             return;
         }
-        s_last_write_us = now;
+        s_last_write_us = esp_timer_get_time();
     }
 
     if (s_avi.frames == 0 && w > 0 && h > 0) {
@@ -816,7 +844,11 @@ static void rec_task(void *arg)
     rec_frame_t f;
 
     for (;;) {
-        bool got = (xQueueReceive(s_queue, &f, pdMS_TO_TICKS(50)) == pdTRUE);
+        /* 门铃事件录像（摄像头归本模块独占）时不能等队列：tap 不会来帧，
+         * 每轮白等 50ms 会把帧率锁死在 ~20fps 以下。此时直接去 grab，
+         * grab 自身会阻塞到下一帧（传感器出帧节奏），不会空转。 */
+        const TickType_t rx_wait = s_cam_owned ? 0 : pdMS_TO_TICKS(50);
+        bool got = (xQueueReceive(s_queue, &f, rx_wait) == pdTRUE);
         int64_t now = esp_timer_get_time();
 
         /* 1. 未要求录像：收尾并清空残留帧 */
@@ -1129,6 +1161,7 @@ esp_err_t xiaozhi_recorder_start_event(const char *event_id, uint32_t duration_m
     s_want = true;
     s_retry_at_us = 0;
     s_last_write_us = 0;
+    s_next_due_us = 0;
 
     /* 门铃事件录像开始 → 点亮 LED2；到点结束在 rec_release_resources() 里熄灭 */
     rec_event_led(true);

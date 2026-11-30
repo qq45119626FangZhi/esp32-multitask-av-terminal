@@ -40,13 +40,26 @@
 static httpd_handle_t s_server = NULL;
 static char s_url[40] = "";
 
-/* MJPEG 帧：tap 写 s_frame_buf，发送任务拷到 s_frame_tx 再往外发 */
+/* MJPEG 帧：tap 按目标帧率写环形缓冲，发送任务取最旧一帧拷到 s_frame_tx 再发出。
+ *
+ * 2026-11-30 改造（配合采集/显示解耦）：采集现在能到 25~30fps，推流如果还按"单槽
+ * 最新帧"发，WiFi 稍有抖动就会一帧接一帧地丢，上位机看起来一顿一顿的。
+ * 这里给 2 帧缓冲（15fps 时约 130ms 延迟），上位机画面比下位机晚 ~100ms，
+ * 换来发送侧可以按自己的节奏消化突发，不再和采集强绑定。缓冲满时丢最旧的帧，
+ * 保证延迟不会越积越大。 */
+#define XIAOZHI_HTTP_STREAM_FPS    15
+#define XIAOZHI_HTTP_STREAM_SLOTS  2
+
 static SemaphoreHandle_t s_frame_lock = NULL;
 static SemaphoreHandle_t s_frame_sem = NULL;
-static uint8_t *s_frame_buf = NULL;
+static uint8_t *s_ring[XIAOZHI_HTTP_STREAM_SLOTS];
+static size_t s_ring_len[XIAOZHI_HTTP_STREAM_SLOTS];
+static uint32_t s_ring_seq[XIAOZHI_HTTP_STREAM_SLOTS];
+static int s_ring_head = 0;
+static int s_ring_count = 0;
+static uint32_t s_seq_next = 0;
+static int64_t s_stream_next_us = 0;
 static uint8_t *s_frame_tx = NULL;
-static size_t s_frame_len = 0;
-static uint32_t s_frame_seq = 0;
 static volatile bool s_stream_active = false;
 
 static QueueHandle_t s_stream_q = NULL;
@@ -919,6 +932,12 @@ static esp_err_t status_handler(httpd_req_t *req)
                         xiaozhi_appmode_name(xiaozhi_appmode_get()),
                         xiaozhi_recorder_state_name(st.state), st.file);
     n = status_json_cat(n, "\"frames\":%u,\"fps\":%u.%u,", (unsigned)st.frames, fps10 / 10U, fps10 % 10U);
+    /* cam_fps：预览任务的实测采集帧率（录像/推流的上限），用来区分
+     * "采集不够快" 还是 "写盘/发送跟不上" */
+    {
+        unsigned cam10 = xiaozhi_camview_grab_fps_x10();
+        n = status_json_cat(n, "\"cam_fps\":%u.%u,", cam10 / 10U, cam10 % 10U);
+    }
     n = status_json_cat(n, "\"dropped\":%u,\"files\":%u,\"reason\":\"%s\",", (unsigned)st.dropped,
                         (unsigned)st.files, st.reason);
     n = status_json_cat(n, "\"sd_ready\":%s,\"sd_free_mb\":%u,",
@@ -1635,7 +1654,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
 
 /* ---------------- MJPEG 实时预览 ---------------- */
 
-/* 预览任务每帧回调（同步执行）：只做一次 memcpy，绝不能阻塞 */
+/* 预览任务每帧回调（同步执行）：只做限速 + 一次 memcpy，绝不能阻塞 */
 static void http_stream_on_frame(const uint8_t *jpeg, size_t len, int w, int h, void *ctx)
 {
     (void)w;
@@ -1644,12 +1663,36 @@ static void http_stream_on_frame(const uint8_t *jpeg, size_t len, int w, int h, 
     if (!s_stream_active || len == 0 || len > XIAOZHI_HTTP_FRAME_MAX) {
         return;
     }
-    if (xSemaphoreTake(s_frame_lock, 0) != pdTRUE) {
-        return; /* 上一帧还没被发送任务取走，直接丢这一帧 */
+
+    /* 采集 25~30fps → 推流按 XIAOZHI_HTTP_STREAM_FPS 限速。
+     * 同样用时间累加器：采集间隔和推流周期不整除时，简单的"最小间隔"判断
+     * 会退化成"隔一帧丢一帧"（28fps 只剩 14fps），累加器才守得住平均值。 */
+    int64_t now = esp_timer_get_time();
+    const int64_t period_us = 1000000 / XIAOZHI_HTTP_STREAM_FPS;
+    if (s_stream_next_us == 0) {
+        s_stream_next_us = now;
     }
-    memcpy(s_frame_buf, jpeg, len);
-    s_frame_len = len;
-    s_frame_seq++;
+    if (now < s_stream_next_us) {
+        return;
+    }
+    s_stream_next_us += period_us;
+    if (s_stream_next_us <= now) {
+        s_stream_next_us = now + period_us;
+    }
+
+    if (xSemaphoreTake(s_frame_lock, 0) != pdTRUE) {
+        return; /* 发送任务正在取帧，这一帧直接丢 */
+    }
+    if (s_ring_count >= XIAOZHI_HTTP_STREAM_SLOTS) {
+        /* 满：丢最旧，保证上位机延迟不越积越大 */
+        s_ring_head = (s_ring_head + 1) % XIAOZHI_HTTP_STREAM_SLOTS;
+        s_ring_count--;
+    }
+    int idx = (s_ring_head + s_ring_count) % XIAOZHI_HTTP_STREAM_SLOTS;
+    memcpy(s_ring[idx], jpeg, len);
+    s_ring_len[idx] = len;
+    s_ring_seq[idx] = ++s_seq_next;
+    s_ring_count++;
     xSemaphoreGive(s_frame_lock);
     xSemaphoreGive(s_frame_sem);
 }
@@ -1673,19 +1716,21 @@ static void http_serve_stream(httpd_req_t *req)
         (void)http_stream_reject(req, "摄像头未启动：请先切到监控模式\n");
         return;
     }
-    if (s_frame_buf == NULL || s_frame_tx == NULL || s_frame_lock == NULL || s_frame_sem == NULL) {
+    if (s_ring[0] == NULL || s_frame_tx == NULL || s_frame_lock == NULL || s_frame_sem == NULL) {
         (void)http_stream_reject(req, "服务器内存不足\n");
         return;
     }
 
-    /* 清掉可能残留的信号量，再挂上订阅 */
+    /* 清掉可能残留的信号量与环形缓冲，再挂上订阅 */
     while (xSemaphoreTake(s_frame_sem, 0) == pdTRUE) {
     }
     if (xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
-        s_frame_len = 0;
-        s_frame_seq = 0;
+        s_ring_head = 0;
+        s_ring_count = 0;
+        s_seq_next = 0;
         xSemaphoreGive(s_frame_lock);
     }
+    s_stream_next_us = 0;
 
     if (xiaozhi_camview_set_frame_tap(XIAOZHI_CAMVIEW_TAP_STREAM, http_stream_on_frame, NULL) != ESP_OK) {
         (void)http_stream_reject(req, "挂接预览失败\n");
@@ -1720,13 +1765,17 @@ static void http_serve_stream(httpd_req_t *req)
         uint32_t seq = 0;
         size_t len = 0;
         if (xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            seq = s_frame_seq;
-            len = s_frame_len;
-            if (len > 0 && len <= XIAOZHI_HTTP_FRAME_MAX) {
-                /* 前 128 字节留给 multipart 头，避免合并时再拷一次 JPEG */
-                memcpy(s_frame_tx + 128, s_frame_buf, len);
-            } else {
-                len = 0;
+            if (s_ring_count > 0) {
+                seq = s_ring_seq[s_ring_head];
+                len = s_ring_len[s_ring_head];
+                if (len > 0 && len <= XIAOZHI_HTTP_FRAME_MAX) {
+                    /* 前 128 字节留给 multipart 头，避免合并时再拷一次 JPEG */
+                    memcpy(s_frame_tx + 128, s_ring[s_ring_head], len);
+                } else {
+                    len = 0;
+                }
+                s_ring_head = (s_ring_head + 1) % XIAOZHI_HTTP_STREAM_SLOTS;
+                s_ring_count--;
             }
             xSemaphoreGive(s_frame_lock);
         }
@@ -1854,13 +1903,22 @@ esp_err_t xiaozhi_http_init(void)
         return ESP_OK;
     }
 
-    s_frame_buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* 环形缓冲：SLOTS 帧（15fps 时 2 帧 ≈ 130ms 延迟） */
+    for (int i = 0; i < XIAOZHI_HTTP_STREAM_SLOTS; i++) {
+        s_ring[i] = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     /* 发送缓冲多留 512 字节：要把 multipart 头 + JPEG + CRLF 合并成一次 send */
     s_frame_tx = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_FRAME_MAX + 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_frame_lock = xSemaphoreCreateMutex();
     s_frame_sem = xSemaphoreCreateBinary();
     s_stream_q = xQueueCreate(1, sizeof(httpd_req_t *));
-    if (s_frame_buf == NULL || s_frame_tx == NULL || s_frame_lock == NULL || s_frame_sem == NULL ||
+    bool ring_ok = true;
+    for (int i = 0; i < XIAOZHI_HTTP_STREAM_SLOTS; i++) {
+        if (s_ring[i] == NULL) {
+            ring_ok = false;
+        }
+    }
+    if (!ring_ok || s_frame_tx == NULL || s_frame_lock == NULL || s_frame_sem == NULL ||
         s_stream_q == NULL) {
         ESP_LOGE(TAG, "buffer/queue alloc failed, web disabled");
         return ESP_ERR_NO_MEM;

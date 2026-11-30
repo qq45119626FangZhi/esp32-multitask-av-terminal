@@ -48,14 +48,18 @@
 /* 1 = 向门铃模块注入录像后端（门铃事件录 XIAOZHI_DOORBELL_RECORD_MS 秒） */
 #define XIAOZHI_REC_EVENT_ENABLE        1
 
-/* 录像帧率：摄像头预览 10fps，多的帧在 tap 里直接丢，不写盘 */
-#define XIAOZHI_REC_FPS                 8
+/* 录像帧率：按时间累加器节流（见 rec_throttle_allow），采集快于该值时均匀丢帧。
+ * 2026-11-30 由 8 提到 24（门铃需求：≥20fps，目标 24fps）。 */
+#define XIAOZHI_REC_FPS                 24
 
 /* 单个文件最长时长（ms）：需求规定单文件最长 3 分钟 */
 #define XIAOZHI_REC_SLICE_MS            180000
 
-/* 回填 AVI 头 + fsync 的周期（ms）：掉电最多丢这么多，文件仍可播 */
-#define XIAOZHI_REC_SYNC_MS             1000
+/* 回填 AVI 头 + fsync 的周期（ms）：掉电最多丢这么多，文件仍可播。
+ * 2026-11-30 由 1000 改为 3000：24fps 下 fsync 会周期性阻塞几百毫秒，
+ * 实测门铃 20s 事件录像平均只有 21.9fps（目标 24）。fsync 拉长到 3s 后
+ * 卡顿次数减少 2/3，掉电最多丢 3s（用户已确认可接受 2~3s）。 */
+#define XIAOZHI_REC_SYNC_MS             3000
 
 /* 门铃事件录像的状态灯（需求 2026-11-30）：
  *   开始录制点亮 LED2，录完（20 s）熄灭；再次按铃重新点亮；切模式立刻熄灭。
