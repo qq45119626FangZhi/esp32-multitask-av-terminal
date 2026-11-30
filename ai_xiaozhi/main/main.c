@@ -115,8 +115,8 @@ void app_main(void)
     // 摄像头预览视图：默认只注册监控模式钩子（不建画面、不启用摄像头）；
     // 切到监控模式 = 启动摄像头 + 全屏预览，切走 = 关闭画面 + 释放摄像头
     xiaozhi_camview_init();
-    // 状态灯（WS2812 ×2，DIN=GPIO46）：监控模式摄像头画面打开后点亮 LED2 绿色，
-    // 切到语音/门铃模式（画面关闭）自动熄灭；XIAOZHI_LED_ENABLE=0 时为空实现
+    // 状态灯（WS2812 ×2，DIN=GPIO46）：LED2 由门铃事件录像驱动（录音开始点亮、
+    // 20 s 结束熄灭、切模式立刻熄灭）；监控模式不点灯。XIAOZHI_LED_ENABLE=0 时为空实现
     xiaozhi_led_init();
     // 门铃业务初始化（注册门铃模式钩子：响铃/屏显/事件日志/录像钩子）
     xiaozhi_doorbell_init();

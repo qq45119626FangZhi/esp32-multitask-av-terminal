@@ -175,6 +175,10 @@ void xiaozhi_wifi_init(void)
     ESP_LOGI(TAG, "wifi power save disabled (WIFI_PS_NONE)");
   }
 
+  /* 曾经试过 esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11N) 来避免速率
+   * 掉到 11b/g：实测（2026-11-28）下载 142 KB/s → 104 KB/s，反而更差，
+   * 说明瓶颈不在速率档位，已回退，保持 b/g/n 全开。 */
+
   ESP_LOGI(TAG, "wifi_init_sta finished");
 
   EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
@@ -231,6 +235,19 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     // ! 删除配网的二维码
     xiaozhi_lvgl_delete_qrcode();
     s_retry_num = 0;
+    /* 实验（2026-11-30）：强制固定 802.11n MCS7 发送速率，用来判断"速率自适应选了低档"
+     * 是不是大文件传输只有 ~100KB/s 的原因。若强制后吞吐明显上升就保留，
+     * 否则回退（固定速率在弱信号下会加剧丢包）。 */
+    /* 试过强制 esp_wifi_config_80211_tx_rate(MCS7_LGI)，本机返回错误（不支持），已移除 */
+
+    /* 省电模式在初始化阶段设置过一次，这里在拿到 IP 后再设一次并读回实际值：
+     * 若驱动把它改回 MIN_MODEM，ACK 会被拖到 DTIM 周期，TCP 窗口就会"停等"，
+     * 这正是大文件只有 1~2 Mbps 的典型表现。 */
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    wifi_ps_type_t ps_now = WIFI_PS_MIN_MODEM;
+    if (esp_wifi_get_ps(&ps_now) == ESP_OK) {
+        ESP_LOGW(TAG, "wifi ps now=%d (0=NONE 1=MIN_MODEM 2=MAX_MODEM)", (int)ps_now);
+    }
     // 一旦获取到IP说明联网成功，主动修改事件标志组的对应的标志位
     xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
   }

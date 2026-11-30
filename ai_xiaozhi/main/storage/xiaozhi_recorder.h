@@ -57,6 +57,12 @@
 /* 回填 AVI 头 + fsync 的周期（ms）：掉电最多丢这么多，文件仍可播 */
 #define XIAOZHI_REC_SYNC_MS             1000
 
+/* 门铃事件录像的状态灯（需求 2026-11-30）：
+ *   开始录制点亮 LED2，录完（20 s）熄灭；再次按铃重新点亮；切模式立刻熄灭。
+ * 监控模式的连续录像不点灯。0 = 关闭该功能。 */
+#define XIAOZHI_REC_EVENT_LED           1
+#define XIAOZHI_REC_EVENT_LED_INDEX     0 /* 0 = LED2（靠近 DIN 的第一颗） */
+
 /* 剩余空间巡检周期（ms） */
 #define XIAOZHI_REC_SPACE_CHECK_MS      5000
 

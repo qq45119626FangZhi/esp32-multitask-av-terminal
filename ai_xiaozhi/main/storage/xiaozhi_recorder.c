@@ -22,6 +22,7 @@
 #include "xiaozhi_camera.h"
 #include "xiaozhi_camview.h"
 #include "xiaozhi_doorbell.h"
+#include "xiaozhi_led.h"
 #include "xiaozhi_sdcard.h"
 
 #define TAG "recorder"
@@ -764,8 +765,22 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
 /* 停止清理                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/* 门铃事件录像状态灯：点亮/熄灭 LED2（监控模式连续录像不会走到这里的点亮分支） */
+static void rec_event_led(bool on)
+{
+#if XIAOZHI_REC_EVENT_LED
+    (void)xiaozhi_led_set(XIAOZHI_REC_EVENT_LED_INDEX, 0, on ? XIAOZHI_LED_BRIGHT_G : 0, 0);
+#else
+    (void)on;
+#endif
+}
+
 static void rec_release_resources(void)
 {
+    /* 事件录像结束/被切模式打断 → 立刻灭灯（需求：切其它模式直接关闭 LED2） */
+    if (s_event) {
+        rec_event_led(false);
+    }
     if (s_tap_registered) {
         (void)xiaozhi_camview_set_frame_tap(XIAOZHI_CAMVIEW_TAP_RECORDER, NULL, NULL);
         s_tap_registered = false;
@@ -1114,6 +1129,9 @@ esp_err_t xiaozhi_recorder_start_event(const char *event_id, uint32_t duration_m
     s_want = true;
     s_retry_at_us = 0;
     s_last_write_us = 0;
+
+    /* 门铃事件录像开始 → 点亮 LED2；到点结束在 rec_release_resources() 里熄灭 */
+    rec_event_led(true);
 
     ESP_LOGI(TAG, "event record start: prefix=%s duration=%u ms", s_prefix, (unsigned)duration_ms);
     return ESP_OK;

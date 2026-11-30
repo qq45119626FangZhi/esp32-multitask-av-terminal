@@ -424,20 +424,31 @@ esp_err_t xiaozhi_sdcard_ensure_path(const char *rel)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* 允许调用方传 "xiaozhi/upload/a" 或 "/sdcard/xiaozhi/upload/a"：
-     * 带前导 / 时先跳过；带挂载点前缀时去掉，避免拼成 /sdcard//sdcard/... */
+    /* 统一成"相对挂载点"的形式，"xiaozhi/upload/a" / "/xiaozhi/upload/a" /
+     * "/sdcard/xiaozhi/upload/a" 三种写法都归一成 "xiaozhi/upload/a"。
+     * 注意：/sdcard 只是 VFS 挂载点，卡上并没有 sdcard 这个目录；
+     * 若不去掉挂载点前缀，会拼成 /sdcard/sdcard/... 在卡上多建一层 sdcard。 */
     const char *tail = rel;
     while (*tail == '/') {
         tail++;
     }
-    const size_t mount_len = strlen(XIAOZHI_SD_MOUNT_POINT);
-    if (strncmp(tail, XIAOZHI_SD_MOUNT_POINT, mount_len) == 0 && tail[mount_len] == '/') {
-        tail += mount_len;
+    const char *mount_rel = XIAOZHI_SD_MOUNT_POINT; /* "/sdcard" */
+    if (mount_rel[0] == '/') {
+        mount_rel++; /* "sdcard"：与去掉前导 / 的 tail 对齐比较 */
+    }
+    const size_t mount_rel_len = strlen(mount_rel);
+    if (strncmp(tail, mount_rel, mount_rel_len) == 0 &&
+        (tail[mount_rel_len] == '/' || tail[mount_rel_len] == '\0')) {
+        tail += mount_rel_len;
         while (*tail == '/') {
             tail++;
         }
     }
+    if (*tail == '\0') {
+        return ESP_OK; /* 传的就是挂载点本身，没有子目录要建 */
+    }
 
+    const size_t mount_len = strlen(XIAOZHI_SD_MOUNT_POINT);
     char path[XIAOZHI_SD_PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/%s", XIAOZHI_SD_MOUNT_POINT, tail);
     if (n <= 0 || n >= (int)sizeof(path)) {
@@ -453,6 +464,7 @@ esp_err_t xiaozhi_sdcard_ensure_path(const char *rel)
         esp_err_t err = xiaozhi_sdcard_mkdir_if_absent(path);
         *p = '/';
         if (err != ESP_OK) {
+            ESP_LOGW(TAG, "ensure_path: mkdir %s failed", path);
             return err;
         }
     }

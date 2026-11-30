@@ -21,6 +21,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "lwip/sockets.h"
 
 #include "xiaozhi_appmode.h"
@@ -260,6 +261,29 @@ static void http_sock_tune(httpd_req_t *req)
     }
     int nodelay = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    /* 注意：这里不要再 setsockopt(SO_SNDBUF)。
+     * 实测（2026-11-28）把这个 socket 的发送缓冲直接覆盖成 32KB 后，
+     * 下载会正好卡在 32KB 处不再前进，3 s 后 send 超时中断——
+     * 说明 lwIP 里 "允许排队" 与 "实际能发出去" 是两笔账，硬改 snd_buf 会把它们掰开。
+     * 发送缓冲统一走 sdkconfig 的 CONFIG_LWIP_TCP_SND_BUF_DEFAULT。 */
+}
+
+/* 上位机传输速率提示：每次传输打印一行（WARN 级，因为当前 sdkconfig 只保留 W/E 日志）。
+ * 同时给出 KB/s、Mbps 和当前 RSSI，便于区分"链路差"还是"实现慢"。 */
+static void http_log_transfer(const char *what_cn, const char *rel, size_t bytes, int64_t us)
+{
+    unsigned kbps = (us > 0) ? (unsigned)((uint64_t)bytes * 1000000ULL / (uint64_t)us / 1024ULL) : 0;
+    /* KB/s → Mbps 的 100 倍定点（避免浮点格式化） */
+    unsigned mbps100 = (unsigned)((uint64_t)kbps * 800ULL / 1024ULL);
+    wifi_ap_record_t ap;
+    int ok = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    int rssi = ok ? (int)ap.rssi : 0;
+    unsigned ch = ok ? (unsigned)ap.primary : 0;
+    /* 11b/g/n 能力位：如果只有 11b，说明协商速率上限只有 11M，吞吐 1Mbps 也就正常了 */
+    const char *phy = !ok ? "?" : (ap.phy_11n ? "11n" : (ap.phy_11g ? "11g" : (ap.phy_11b ? "11b" : "?")));
+    ESP_LOGW(TAG, "上位机%s %s: %u KB / %u ms = %u KB/s (%u.%02u Mbps), rssi=%d ch=%u phy=%s", what_cn, rel,
+             (unsigned)(bytes / 1024), (unsigned)(us / 1000), kbps, mbps100 / 100U, mbps100 % 100U, rssi, ch, phy);
 }
 
 /* 阻塞 socket 上循环写满：大块数据不能假定一次 send 全发出去 */
@@ -721,6 +745,37 @@ static esp_err_t download_handler(httpd_req_t *req)
 
     http_sock_tune(req);
 
+    /* ---- Range 支持：上位机用它做多连接分片并发下载 ----
+     * 只支持单区间 "bytes=a-b" / "bytes=a-"；非法或越界一律按整文件返回（200），
+     * 这样不支持 Range 的老客户端行为完全不变。 */
+    size_t start_off = 0;
+    size_t want_len = (size_t)st.st_size;
+    bool partial = false;
+    char range_hdr[64];
+    if (httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) == ESP_OK &&
+        strncmp(range_hdr, "bytes=", 6) == 0) {
+        const char *p = range_hdr + 6;
+        const char *dash = strchr(p, '-');
+        if (dash != NULL && dash != p) {
+            unsigned long long a = strtoull(p, NULL, 10);
+            unsigned long long b = (dash[1] != '\0') ? strtoull(dash + 1, NULL, 10) : 0;
+            if (b == 0 || b >= (unsigned long long)st.st_size) {
+                b = (unsigned long long)st.st_size - 1;
+            }
+            if (a < (unsigned long long)st.st_size && a <= b) {
+                start_off = (size_t)a;
+                want_len = (size_t)(b - a + 1);
+                partial = true;
+            }
+        }
+    }
+    if (partial && fseek(fp, (long)start_off, SEEK_SET) != 0) {
+        free(buf);
+        fclose(fp);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "定位文件失败\n");
+    }
+
     /* 关键：这里不再用 httpd_resp_send_chunk（chunked 没有 Content-Length）。
      * 上位机/安卓 App 普遍先读 Content-Length 得到文件大小，再据此显示进度、
      * 判断传输是否完整；chunked 时长度为 -1，界面就显示 0 B，有的实现还会直接
@@ -733,16 +788,31 @@ static esp_err_t download_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    char hdr[512];
-    int hn = snprintf(hdr, sizeof(hdr),
+    char hdr[640];
+    int hn;
+    if (partial) {
+        hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 206 Partial Content\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %u\r\n"
+                      "Content-Range: bytes %u-%u/%u\r\n"
+                      "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Accept-Ranges: bytes\r\n"
+                      "\r\n",
+                      http_mime_of(base), (unsigned)want_len, (unsigned)start_off,
+                      (unsigned)(start_off + want_len - 1), (unsigned)st.st_size, base);
+    } else {
+        hn = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\n"
                       "Content-Type: %s\r\n"
                       "Content-Length: %u\r\n"
                       "Content-Disposition: attachment; filename=\"%s\"\r\n"
                       "Cache-Control: no-store\r\n"
-                      "Accept-Ranges: none\r\n"
+                      "Accept-Ranges: bytes\r\n"
                       "\r\n",
                       http_mime_of(base), (unsigned)st.st_size, base);
+    }
     if (hn <= 0 || hn >= (int)sizeof(hdr) || http_send_all(fd, hdr, (size_t)hn) != 0) {
         free(buf);
         fclose(fp);
@@ -757,10 +827,18 @@ static esp_err_t download_handler(httpd_req_t *req)
     }
 
     int64_t t_dl = esp_timer_get_time();
+    int64_t t_read_us = 0;
+    int64_t t_send_us = 0;
     esp_err_t err = ESP_OK;
     size_t total = 0;
-    while (total < (size_t)st.st_size) {
-        size_t n = fread(buf, 1, XIAOZHI_HTTP_TX_CHUNK, fp);
+    while (total < want_len) {
+        int64_t t0 = esp_timer_get_time();
+        size_t ask = want_len - total;
+        if (ask > XIAOZHI_HTTP_TX_CHUNK) {
+            ask = XIAOZHI_HTTP_TX_CHUNK;
+        }
+        size_t n = fread(buf, 1, ask, fp);
+        int64_t t1 = esp_timer_get_time();
         if (n == 0) {
             break; /* 卡被拔走/读失败 */
         }
@@ -768,6 +846,9 @@ static esp_err_t download_handler(httpd_req_t *req)
             err = ESP_FAIL; /* 客户端断开 */
             break;
         }
+        int64_t t2 = esp_timer_get_time();
+        t_read_us += (t1 - t0);
+        t_send_us += (t2 - t1);
         total += n;
     }
 
@@ -776,14 +857,23 @@ static esp_err_t download_handler(httpd_req_t *req)
 
     /* 短读（卡被拔/读失败）：返回失败让 httpd 直接关连接。
      * 已经承诺了 Content-Length，若不关，客户端会一直等剩余字节直到超时。 */
-    if (total != (size_t)st.st_size) {
+    if (total != want_len) {
         err = ESP_FAIL;
     }
 
     int64_t dl_us = esp_timer_get_time() - t_dl;
-    unsigned dl_kbps = (dl_us > 0) ? (unsigned)((uint64_t)total * 1000000ULL / (uint64_t)dl_us / 1024ULL) : 0;
-    ESP_LOGI(TAG, "download %s: %u/%u bytes in %u ms (%u KB/s, %s)", rel, (unsigned)total,
-             (unsigned)st.st_size, (unsigned)(dl_us / 1000), dl_kbps, (err == ESP_OK) ? "ok" : "aborted");
+    http_log_transfer(err == ESP_OK ? "下载" : "下载(中断)", rel, total, dl_us);
+    /* 时间拆分：read = SD 读卡耗时，send = 写 socket（含等 ACK）耗时。
+     * 两者之差就是 fread/send 之间的调度空档，用于判断瓶颈在卡还是在 TCP/WiFi。
+     * 同时给出内部 RAM 余量：lwIP 的 pbuf 只能用内部 RAM，余量太小会让 tcp_write 拿不到
+     * 缓冲、send 反复等内存，表现为速率卡在某个固定档位。 */
+    ESP_LOGW(TAG, "下载耗时拆分 %s: total=%u ms, sd_read=%u ms, sock_send=%u ms, iram_free=%u KB(max=%u KB)",
+             rel, (unsigned)(dl_us / 1000), (unsigned)(t_read_us / 1000), (unsigned)(t_send_us / 1000),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024));
+
+    /* 调试期用过的 wifi ps 模式与 lwIP 统计已移除：实测两者都正常
+     * （ps=NONE、drop/memerr 全 0），保留下来只会刷屏并占 flash。 */
     return err;
 }
 
@@ -1228,6 +1318,175 @@ static esp_err_t ota_reboot_handler(httpd_req_t *req)
 
 /* ---------------- 文件上传（上位机 → SD 卡） ---------------- */
 
+/* ============================================================================
+ * 临时带宽诊断接口（不碰 SD，只测网络+协议栈）
+ *   GET  /api/dbg_send?mb=5   直接吐 N MB 0x5A，用于区分"卡慢"还是"网络慢"
+ *   POST /api/dbg_recv        收下 body 但不落盘，只看接收速率
+ * 定位完可以整段删掉，不影响其它功能。
+ * ========================================================================== */
+static esp_err_t dbg_send_handler(httpd_req_t *req)
+{
+    int mb = 5;
+    char q[48];
+    if (httpd_req_get_url_query_len(req) > 0 && httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        char v[8];
+        if (httpd_query_key_value(q, "mb", v, sizeof(v)) == ESP_OK) {
+            mb = atoi(v);
+        }
+    }
+    if (mb <= 0 || mb > 64) {
+        mb = 5;
+    }
+
+    size_t total = (size_t)mb * 1024 * 1024;
+    size_t chunk = XIAOZHI_HTTP_TX_CHUNK;
+    char *buf = (char *)heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM);
+    if (buf == NULL) {
+        buf = (char *)malloc(chunk);
+    }
+    if (buf == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nomem");
+    }
+    memset(buf, 0x5A, chunk);
+
+    char clen[24];
+    snprintf(clen, sizeof(clen), "%u", (unsigned)total);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Length", clen);
+
+    int fd = httpd_req_to_sockfd(req);
+    http_sock_tune(req);
+    int64_t t0 = esp_timer_get_time();
+    size_t sent = 0;
+    esp_err_t err = ESP_OK;
+    while (sent < total) {
+        size_t n = (total - sent > chunk) ? chunk : (total - sent);
+        if (http_send_all(fd, buf, n) != 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        sent += n;
+    }
+    int64_t us = esp_timer_get_time() - t0;
+    free(buf);
+    http_log_transfer("测速(纯网络)", "dbg_send", sent, us);
+    return err;
+}
+
+static esp_err_t dbg_recv_handler(httpd_req_t *req)
+{
+    size_t remain = req->content_len;
+    size_t chunk = XIAOZHI_HTTP_RX_CHUNK;
+    char *buf = (char *)heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM);
+    if (buf == NULL) {
+        buf = (char *)malloc(chunk);
+    }
+    if (buf == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nomem");
+    }
+
+    int64_t t0 = esp_timer_get_time();
+    size_t done = 0;
+    int timeouts = 0;
+    while (done < remain) {
+        size_t want = (remain - done > chunk) ? chunk : (remain - done);
+        int n = httpd_req_recv(req, buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts > 5) {
+                break;
+            }
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        done += (size_t)n;
+    }
+    int64_t us = esp_timer_get_time() - t0;
+    free(buf);
+    http_log_transfer("测速(纯网络)", "dbg_recv", done, us);
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
+/* GET /api/dbg_udp?ip=10.229.40.98&port=9999&kb=5000
+ * 纯 WiFi 发送能力测试：UDP 打流，不受 TCP 窗口/ACK 影响。
+ * 若 UDP 也只有 1~2 Mbps，说明是空口/AP 限制；若 UDP 有 5~10 Mbps，
+ * 说明瓶颈在 TCP 实现（窗口/ACK），可以继续在协议栈上做文章。 */
+static esp_err_t dbg_udp_handler(httpd_req_t *req)
+{
+    char q[96];
+    char ip[24] = "255.255.255.255";
+    int port = 9999;
+    int kb = 5000;
+    int burst = 9; /* 每 10 ms 发多少包：9 包 ≈ 1.26 MB/s ≈ 10 Mbps，用来给空口定速 */
+    if (httpd_req_get_url_query_len(req) > 0 && httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        char v[24];
+        if (httpd_query_key_value(q, "ip", v, sizeof(v)) == ESP_OK) {
+            snprintf(ip, sizeof(ip), "%s", v);
+        }
+        if (httpd_query_key_value(q, "port", v, sizeof(v)) == ESP_OK) {
+            port = atoi(v);
+        }
+        if (httpd_query_key_value(q, "kb", v, sizeof(v)) == ESP_OK) {
+            kb = atoi(v);
+        }
+        if (httpd_query_key_value(q, "burst", v, sizeof(v)) == ESP_OK) {
+            burst = atoi(v);
+        }
+    }
+    if (burst <= 0 || burst > 200) {
+        burst = 9;
+    }
+    if (port <= 0 || port > 65535) {
+        port = 9999;
+    }
+    if (kb <= 0 || kb > 64 * 1024) {
+        kb = 5000;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "socket");
+    }
+    struct sockaddr_in dst = {0};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons((uint16_t)port);
+    if (inet_aton(ip, &dst.sin_addr) == 0) {
+        close(fd);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ip");
+    }
+
+    enum { PKT = 1400 };
+    char *buf = (char *)malloc(PKT);
+    if (buf == NULL) {
+        close(fd);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nomem");
+    }
+    memset(buf, 0x5A, PKT);
+
+    size_t total = (size_t)kb * 1024;
+    size_t sent = 0;
+    int in_burst = 0;
+    int64_t t0 = esp_timer_get_time();
+    while (sent < total) {
+        int n = sendto(fd, buf, PKT, 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (n <= 0) {
+            break;
+        }
+        sent += (size_t)n;
+        if (++in_burst >= burst) {
+            in_burst = 0;
+            vTaskDelay(1); /* 按 10 ms 节流，模拟 ~burst*1.4KB*100 B/s 的发送速率 */
+        }
+    }
+    int64_t us = esp_timer_get_time() - t0;
+    free(buf);
+    close(fd);
+
+    http_log_transfer("UDP下行", ip, sent, us);
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
 /* POST /api/upload?path=xiaozhi/upload/xxx.bin[&mkdir=1]
  *   请求体 = 文件原始字节，长度必须由 Content-Length 给出。
  *   不支持 Transfer-Encoding: chunked（curl -T / XHR / fetch 默认都带长度，
@@ -1355,8 +1614,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
         return http_ota_json(req, "500 Internal Server Error", ej);
     }
 
-    ESP_LOGI(TAG, "upload %s: %u bytes in %u ms (%u KB/s)", rel, (unsigned)done,
-             (unsigned)(dur_us / 1000), kbps);
+    http_log_transfer("上传", rel, done, dur_us);
 
     /* static：httpd 任务栈只有 4~8 KB，320 B 的 JSON 不放栈上；handler 串行执行，安全 */
     static char resp[384];
@@ -1558,7 +1816,8 @@ static esp_err_t stream_handler(httpd_req_t *req)
 /* 内存余量诊断：内部 RAM 在 SR/音频初始化后很紧，httpd 栈分配失败时靠这行定位 */
 static void http_log_heap(const char *when)
 {
-    ESP_LOGI(TAG, "heap@%s: internal free=%u KB (largest=%u KB), psram free=%u KB", when,
+    /* WARN 级：sdkconfig 只保留 W/E，INFO 会被编译期删掉；这行是排查传输/内存问题的关键指标 */
+    ESP_LOGW(TAG, "heap@%s: internal free=%u KB (largest=%u KB), psram free=%u KB", when,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
@@ -1663,6 +1922,10 @@ esp_err_t xiaozhi_http_init(void)
     static const httpd_uri_t uri_ota_reboot = {.uri = "/api/ota/reboot", .method = HTTP_POST, .handler = ota_reboot_handler, .user_ctx = NULL};
     /* 高速上传（上位机 → SD 卡） */
     static const httpd_uri_t uri_upload = {.uri = "/api/upload", .method = HTTP_POST, .handler = upload_handler, .user_ctx = NULL};
+    /* 临时带宽诊断（不碰 SD） */
+    static const httpd_uri_t uri_dbg_send = {.uri = "/api/dbg_send", .method = HTTP_GET, .handler = dbg_send_handler, .user_ctx = NULL};
+    static const httpd_uri_t uri_dbg_recv = {.uri = "/api/dbg_recv", .method = HTTP_POST, .handler = dbg_recv_handler, .user_ctx = NULL};
+    static const httpd_uri_t uri_dbg_udp = {.uri = "/api/dbg_udp", .method = HTTP_GET, .handler = dbg_udp_handler, .user_ctx = NULL};
 
     (void)httpd_register_uri_handler(s_server, &uri_index);
     (void)httpd_register_uri_handler(s_server, &uri_index2);
@@ -1679,6 +1942,9 @@ esp_err_t xiaozhi_http_init(void)
     (void)httpd_register_uri_handler(s_server, &uri_ota_upload);
     (void)httpd_register_uri_handler(s_server, &uri_ota_reboot);
     (void)httpd_register_uri_handler(s_server, &uri_upload);
+    (void)httpd_register_uri_handler(s_server, &uri_dbg_send);
+    (void)httpd_register_uri_handler(s_server, &uri_dbg_recv);
+    (void)httpd_register_uri_handler(s_server, &uri_dbg_udp);
 
     http_update_url(true);
     ESP_LOGI(TAG, "init ok: port=%d, frame=%d KB, stream by xiaozhi_camview tap", XIAOZHI_HTTP_PORT,

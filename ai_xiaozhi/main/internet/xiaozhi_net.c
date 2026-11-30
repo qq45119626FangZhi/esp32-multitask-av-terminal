@@ -51,11 +51,24 @@ static void net_full_path(char *dst, size_t cap, const char *rel)
     snprintf(dst, cap, "%s/%s", XIAOZHI_SD_MOUNT_POINT, rel);
 }
 
+/* 上位机传输速率提示：每次 GET/PUT 打印一行（WARN 级，当前 sdkconfig 只保留 W/E） */
+static void net_log_transfer(const char *what_cn, const char *path, uint64_t bytes, int64_t us)
+{
+    unsigned kbps = (us > 0) ? (unsigned)(bytes * 1000000ULL / (uint64_t)us / 1024ULL) : 0;
+    unsigned mbps100 = (unsigned)((uint64_t)kbps * 800ULL / 1024ULL);
+    ESP_LOGW(TAG, "上位机%s %s: %u KB / %u ms = %u KB/s (%u.%02u Mbps)", what_cn, path,
+             (unsigned)(bytes / 1024), (unsigned)(us / 1000), kbps, mbps100 / 100U, mbps100 % 100U);
+}
+
 /* 大块传输的连接调优：Nagle 只会给尾包加延迟，直接关掉 */
 static void net_sock_tune(int fd)
 {
     int nodelay = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    /* 发送缓冲不在这里改（实测直接覆盖 SO_SNDBUF 会让传输卡在缓冲大小处，
+     * 详见 xiaozhi_http.c 里 http_sock_tune() 的注释）；统一走 sdkconfig 的
+     * CONFIG_LWIP_TCP_SND_BUF_DEFAULT。 */
 
     struct timeval tv;
     tv.tv_sec = XIAOZHI_NET_RECV_TIMEOUT_MS / 1000;
@@ -270,9 +283,7 @@ static void net_do_get(int fd, char *args)
     fclose(fp);
 
     int64_t us = esp_timer_get_time() - t0;
-    unsigned kbps = (us > 0) ? (unsigned)(sent * 1000000ULL / (uint64_t)us / 1024ULL) : 0;
-    ESP_LOGI(TAG, "GET %s: %u/%u bytes (%u KB/s)%s", path, (unsigned)sent, (unsigned)want, kbps,
-             (sent == want) ? "" : " [short]");
+    net_log_transfer((sent == want) ? "下载" : "下载(中断)", path, sent, us);
 }
 
 static void net_do_put(int fd, char *args)
@@ -355,11 +366,9 @@ static void net_do_put(int fd, char *args)
     }
 
     int64_t us = esp_timer_get_time() - t0;
-    unsigned kbps = (us > 0) ? (unsigned)(done * 1000000ULL / (uint64_t)us / 1024ULL) : 0;
 
     if (ok && done == len) {
-        ESP_LOGI(TAG, "PUT %s: %u bytes (%u KB/s)%s", path, (unsigned)done, kbps,
-                 (off > 0) ? " @offset" : "");
+        net_log_transfer("上传", path, done, us);
         (void)net_reply(fd, "+DONE %u\n", (unsigned)done);
     } else {
         ESP_LOGE(TAG, "PUT %s: aborted at %u/%u bytes", path, (unsigned)done, (unsigned)len);
