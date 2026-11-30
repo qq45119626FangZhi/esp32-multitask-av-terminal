@@ -1,9 +1,13 @@
-# esp32-multitask-av-terminal
+# ESP32-S3 智能可视门铃 / 多任务音视频终端（当前版本：V5）
 
-ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监控、SD 卡录像、局域网 Web 预览、Android 上位机控制、预览下载，OTA远程升级** 于一体。项目由一个 ESP32-S3 下位机工程和一个 Android 上位机工程组成，两者通过 HTTP/WebSocket 协同工作。
+> **当前固件版本：V5（5.0.0）**，Android App 名称：**AI监控**。版本号唯一来源为下位机 CMake 配置 `XZ_OTA_VER`。  
+> 更新日期：2026-11-30。本文档已融合 `ai_xiaozhi/main/doc/项目介绍.md` 的 V5 定版功能说明。
 
-- 下位机：`ai_xiaozhi/`，基于 ESP-IDF 5.3.4 + FreeRTOS，负责音频采集/播放、语音识别、云端对话、摄像头预览、录像、配网、本地 HTTP 服务和 OTA。
-- 上位机：`xiaozhi-android-display/`，Android App 负责扫描二维码配网、切换工作模式、查看实时 MJPEG 预览、浏览 SD 卡文件以及发起 OTA 升级。
+ESP32-S3 多任务音视频终端，集 **AI 语音聊天、可视门铃、视频监控、SD 卡录像、局域网 Web 预览、Android 上位机控制、SD 文件管理、TCP 批量传输与 OTA 远程升级** 于一体。项目由一个 ESP32-S3 下位机工程和一个 Android 上位机工程组成，两者通过 HTTP/WebSocket/TCP 协同工作。
+
+- 下位机：`ai_xiaozhi/`，基于 ESP-IDF 5.3.4 + FreeRTOS，负责音频采集/播放、语音识别、云端对话、摄像头预览、录像、配网、本地 HTTP/TCP 服务、SD 文件管理与 OTA。
+- 上位机：`xiaozhi-android-display/`，Android App「AI监控」负责扫码配网、切换工作模式、查看实时 MJPEG 预览、浏览/下载/删除 SD 卡文件以及发起 OTA 升级。
+- 适用硬件：ESP32-S3FN8（8 MB Flash / 8 MB PSRAM Quad）+ OV2640 + ST7789 320×240 + ES8311 + SD 卡。
 - 项目参考了小智（虾哥）开源生态：`https://xiaozhi.dev/docs/`、`https://xiaozhi.me/docs`。
 
 ---
@@ -11,6 +15,7 @@ ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监�
 ## 目录
 
 - [项目简介](#项目简介)
+- [V5 功能总览](#v5-功能总览)
 - [系统架构](#系统架构)
 - [功能特性](#功能特性)
 - [目录结构](#目录结构)
@@ -18,25 +23,41 @@ ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监�
 - [软件架构](#软件架构)
 - [工作模式与交互](#工作模式与交互)
 - [网络服务与接口](#网络服务与接口)
+- [文件管理与 SD 目录](#文件管理与-sd-目录)
 - [构建、烧录与调试](#构建烧录与调试)
 - [OTA 升级](#ota-升级)
 - [Android 上位机](#android-上位机)
 - [运行流程](#运行流程)
+- [V5 关键参数](#v5-关键参数)
+- [版本记录](#版本记录)
 - [依赖与版本](#依赖与版本)
-- [已知事项与维护说明](#已知事项与维护说明)
 - [原始功能说明与截图（按原 README 保留）](#原始功能说明与截图按原-readme-保留)
 
 ---
 
 ## 项目简介
 
-本项目是一套面向 ESP32-S3 的多任务音视频终端方案。设备上电后通过 BLE 配网接入 Wi-Fi，随后完成云端激活与时间同步，默认进入语音模式。用户可通过按键、语音指令或上位机 HTTP 接口，在语音、门铃、监控三种互斥模式之间切换。
+本项目是一套面向 ESP32-S3 的多任务音视频终端方案。V5 版本产品化名称为 **AI监控**，设备上电后通过 BLE/SoftAP 配网接入 Wi-Fi，随后完成云端激活与时间同步，默认进入语音模式。用户可通过按键、语音指令或上位机 HTTP 接口，在语音、门铃、监控三种互斥模式之间切换。
 
-语音模式下，设备通过 ES8311 采集 16 kHz/16 bit 单声道 PCM 音频，经 ESP-SR 完成唤醒与 VAD 检测，再由 Opus 编码后通过 WebSocket 发送到小智后端；后端返回的 Opus 音频经解码后播放，文本则交给 IoT 指令或界面展示。
+语音模式下，设备通过 ES8311 采集 16 kHz/16 bit 单声道 PCM 音频，经 ESP-SR 完成唤醒与 VAD 检测，再由 Opus 编码后通过 WebSocket 发送到小智后端；后端返回的 Opus 音频经解码后播放，文本则交给 IoT 指令或界面展示。V5 首页欢迎语为「你好，我是AI监控」，唤醒词为「小明同学，可以语音对话」。
 
-门铃模式下，SW2 长按或语音可触发门铃事件，设备执行提示音、事件记录和事件录像。
+门铃模式下，SW2 长按或语音可触发门铃事件，设备执行双音门铃、屏幕提示、事件编号和 **20 秒事件录像**，LED2 以白色满亮度指示录制状态。
 
-监控模式下，OV2640 摄像头按需启动，画面同时供 LVGL 本地预览、SD 卡 MJPEG-AVI 循环录像和局域网 MJPEG 推流使用。设备自身不主动推送视频流，而是由浏览器或 Android App 主动拉取 `http://<设备IP>/stream`。
+监控模式下，OV2640 摄像头按需启动，画面同时供 LVGL 本地预览、SD 卡 MJPEG-AVI 循环录像和局域网 MJPEG 预览使用。设备自身不主动推送视频流，而是由浏览器或 Android App 主动拉取 `http://<设备IP>/stream`。三种模式共用同一颗摄像头、同一张 SD 卡、同一块屏和同一套音频资源。
+
+---
+
+## V5 功能总览
+
+一块 ESP32-S3 板子同时承担三类业务，**三种工作模式互斥，由模式仲裁模块串行切换**：
+
+| 模式 | V5 行为 |
+|---|---|
+| `voice`（默认） | 小智 AI 语音助手：唤醒 → 连接 WebSocket → 语音对话 → TTS 播放，屏幕同步表情与文字 |
+| `doorbell` | 可视门铃：双音门铃 + 屏幕提示 + **20 s 事件录像**，LED2 白色指示 |
+| `monitor` | 监控：全屏实时预览 + **连续录像**（3 分钟切片、循环覆盖）+ 网页/App MJPEG 预览 |
+
+V5 主要变化包括：产品化改名（AI小智 → AI监控）、设备详情页展示当前 OTA 槽容量与空闲余量、摄像头输出限速 30 fps、采集与显示解耦、SD 文件管理支持长按删除与递归删除、HTTP/TCP 文件接口增强。
 
 ---
 
@@ -71,24 +92,28 @@ ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监�
 
 ### 下位机功能
 
-1. **主控平台**：ESP32-S3FN8，双核 Xtensa LX7，最高 240 MHz，8 MB Flash，512 KB 片上 SRAM，外扩 PSRAM。
-2. **BLE 配网**：基于 `wifi_prov_mgr` + NimBLE，LCD 显示二维码，PoP 为 `abcd1234`；SW3 长按可清除配网并重启。
-3. **LVGL 界面**：ST7789V 320×240 SPI LCD，LVGL 9，显示欢迎页、语音交互页、模式标题、时间、二维码、设备详情、OTA 进度和底部推流地址。
-4. **AI 语音聊天**：ES8311 音频编解码，ESP-SR 唤醒/VAD，Opus 编解码，WebSocket over TLS 与小智后端交互。
-5. **门铃模式**：SW2 长按或语音触发，播放提示音、屏显提示、记录事件并联动事件录像。
-6. **监控模式**：OV2640 DVP QVGA/JPEG 预览，本地 LVGL 全屏显示，MJPEG-AVI 录像写 SD 卡，3 分钟切片、循环覆盖、卡满/掉盘降级。
-7. **局域网 Web**：设备监听 80 端口，提供首页、目录浏览、文件下载、MJPEG 预览、状态 JSON、模式切换与 OTA API。
-8. **OTA 升级**：双 OTA 分区，支持手机推送包与 SD 卡安装包，启动成功后取消回滚保护。
-9. **状态灯**：2 颗 WS2812，用 RMT 驱动，摄像头画面打开时点亮 LED2 绿色。
-10. **多任务调度**：语音链路绑定 core1，其余业务多数绑定 core0；任务栈与环形缓冲优先放 PSRAM。
+1. **主控平台**：ESP32-S3FN8，双核 Xtensa LX7 最高 240 MHz，8 MB Flash，512 KB 片上 SRAM，外挂 **8 MB PSRAM（Quad 80 MHz）**。
+2. **配网方式**：Wi-Fi STA + BLE/SoftAP 配网，LCD 显示二维码，PoP 为 `abcd1234`；SW3 长按可清除配网并重启。
+3. **LVGL 界面**：ST7789V 320×240 SPI LCD，SPI 40 MHz，LVGL 双缓冲；显示「AI监控」标题、欢迎语、语音交互、模式标题、时间、二维码、设备详情、OTA 进度和底部推流地址。
+4. **AI 语音聊天**：ES8311 全双工 I2S（16 kHz/16 bit/单声道），ESP-SR 唤醒/VAD，Opus 编解码，WebSocket over TLS 与小智后端交互，支持 `SetMode`、`SetVolume`、`SetMute` 等 IoT 指令。
+5. **可视门铃**：SW2 长按或语音触发，双音门铃、屏幕提示、事件编号、**20 s 事件录像（24 fps）**，LED2 白色满亮度指示。
+6. **监控模式**：OV2640 DVP QVGA/JPEG，摄像头输出限速 30 fps，采集与显示解耦（新增 `cam_disp` 解码任务）；画面刷新 15 fps，录像 24 fps、3 分钟切片、循环覆盖、卡满保护。
+7. **局域网 Web**：HTTP 80 端口，提供首页、目录浏览、文件下载、MJPEG 预览、状态 JSON、模式切换、文件上传/删除、带宽诊断与 OTA API。
+8. **TCP 高速通道**：`xiaozhi_net` 监听 8080，供 PC 上位机批量执行 `LS` / `GET` / `PUT` / `DEL`。
+9. **SD 文件管理**：统一目录 `/sdcard/xiaozhi`，支持浏览、下载、上传、删除；目录删除为递归删除，删除正在写的录像会先停录并在删除后恢复。
+10. **OTA 升级**：双 OTA 分区，支持手机推送包与 SD 卡安装包，启动成功后取消回滚保护。
+11. **状态灯**：2 颗 WS2812，用 RMT 驱动；V5 中 LED2 在门铃事件录像期间为白色满亮度。
+12. **多任务调度**：core1 主要留给语音链路，`cam_disp` 以低优先级运行于 core1；其它业务多数绑定 core0；任务栈、帧缓冲和 JPEG 解码缓冲优先放 PSRAM。
 
 ### 上位机功能
 
-- 扫描设备 BLE 配网二维码。
-- 读取设备状态并显示当前模式、流状态、SD 容量等。
+- Android App 名称：**AI监控**。
+- 扫描设备配网二维码或输入设备地址。
+- 读取设备状态并显示当前模式、流状态、SD 容量、版本和 OTA 槽信息。
 - 远程切换 `voice` / `doorbell` / `monitor` 或循环下一个模式。
 - 拉取 MJPEG 实时预览。
-- 浏览、下载 SD 卡中的录像、抓拍与日志。
+- 浏览、下载 SD 卡中的录像、抓拍与日志；Android 10+ 走 MediaStore 落地到 `DCIM/Xiaozhi` 或 `Download/Xiaozhi`。
+- 长按条目删除文件/目录，目录递归删除并刷新当前目录。
 - 查看 OTA 列表、上传/应用升级包并重启设备。
 
 ---
@@ -97,30 +122,34 @@ ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监�
 
 ```text
 esp32-multitask-av-terminal/
-├── README.md                         # 本文档（含原始 README 内容）
+├── README.md                         # 本文档（含 V5 说明与原始 README 内容）
 ├── LICENSE                           # 仓库许可证
 ├── ai_xiaozhi/                       # ESP32-S3 下位机工程
-│   ├── main/
-│   │   ├── main.c                    # app_main 入口与初始化编排
-│   │   ├── CMakeLists.txt            # main 组件注册
-│   │   ├── idf_component.yml         # ESP-IDF 组件依赖清单
-│   │   ├── adc_button/               # ADC 按键（SW2/SW3）
-│   │   ├── app/                      # 语音/门铃/监控三模式仲裁
-│   │   ├── audio/                    # ES8311、SR/VAD、Opus 编解码
-│   │   ├── camera/                   # OV2640 DVP 驱动与引脚
-│   │   ├── common/                   # 任务、栈、优先级、环形缓冲公共封装
-│   │   ├── display/                  # LCD、LVGL、摄像头预览与 UI 覆盖层
-│   │   ├── doorbell/                 # 门铃业务
-│   │   ├── internet/                 # Wi-Fi 配网、激活、WebSocket、HTTP、SNTP
-│   │   ├── led/                      # WS2812 状态灯
-│   │   ├── ota/                      # OTA 升级
-│   │   ├── storage/                  # SD 卡、录像、事件日志
-│   │   └── vol_iot_desc/             # IoT 描述 JSON 与初始状态
+│   ├── CMakeLists.txt                # 工程级 CMake，包含 XZ_OTA_VER 版本唯一来源
+│   ├── sdkconfig                     # ESP-IDF 5.3.4 配置（被 .gitignore 忽略）
+│   ├── partitions.csv                # 双 OTA 分区表
+│   ├── dependencies.lock             # 组件锁定版本
 │   ├── OTA/                          # OTA 包输出目录
 │   ├── tools/pack_ota.ps1            # 多版本 OTA 打包脚本
-│   ├── dependencies.lock             # 组件锁定版本
-│   └── partitions.csv                # 双 OTA 分区表
-└── xiaozhi-android-display/          # Android 上位机工程
+│   └── main/
+│       ├── main.c                    # app_main 入口与初始化编排
+│       ├── CMakeLists.txt            # main 组件注册
+│       ├── idf_component.yml         # ESP-IDF 组件依赖清单
+│       ├── adc_button/               # ADC 按键（SW2/SW3，iot_button）
+│       ├── app/                      # 语音/门铃/监控三模式仲裁
+│       ├── audio/                    # ES8311/I2S、SR(AFE 唤醒/VAD)、Opus 编解码
+│       ├── camera/                   # OV2640 DVP 初始化、抓拍、归还
+│       ├── common/                   # 统一任务封装（栈优先 PSRAM）、优先级/栈枚举
+│       ├── display/                  # ST7789 + LVGL、摄像头预览采集与显示解码
+│       ├── doorbell/                 # 门铃业务：响铃、事件编号、日志、录像后端
+│       ├── internet/                 # Wi-Fi、SNTP、激活、WebSocket、HTTP、TCP 8080、OTA
+│       │   └── xiaozhi_net.c/.h      # TCP 二进制通道（LS/GET/PUT/DEL）
+│       ├── led/                      # WS2812 状态灯
+│       ├── ota/                      # OTA 校验/切换/回滚保护
+│       ├── storage/                  # SD 卡挂载守护、MJPEG-AVI 录像、卡满回收
+│       ├── vol_iot_desc/             # 小智 IoT 物模型描述（含 Mode.SetMode）
+│       └── doc/                      # 项目介绍.md / 整体规划.md / OTA.md
+└── xiaozhi-android-display/          # Android 上位机工程（AI监控）
     ├── app/src/main/java/com/xiaozhi/display/
     │   ├── data/                     # HTTP API、MJPEG 流、OTA API、SD 条目模型
     │   ├── ui/                       # MainActivity / FileBrowserActivity / OtaActivity
@@ -138,12 +167,12 @@ esp32-multitask-av-terminal/
 
 | 项目 | 配置 |
 |---|---|
-| 目标芯片 | ESP32-S3（target `esp32s3`） |
+| 目标芯片 | ESP32-S3FN8（target `esp32s3`，QFN56 rev v0.2） |
 | CPU | 双核 Xtensa LX7，最高 240 MHz |
-| Flash | 8 MB |
+| Flash | 8 MB，双 OTA 槽各 0x3d0000 |
 | SRAM | 512 KB 片上 SRAM |
-| PSRAM | 启用，Quad 80 MHz；任务栈与环形缓冲优先放外部 RAM |
-| FreeRTOS | 1000 Hz tick，最大优先级 25 |
+| PSRAM | 外挂 8 MB，Quad 80 MHz；任务栈、帧缓冲、JPEG 解码缓冲优先放外部 RAM |
+| FreeRTOS | `CONFIG_FREERTOS_HZ=1000`，最大优先级 25 |
 | 串口 | UART0，115200 |
 | BLE | NimBLE |
 | IDF | 5.3.4 |
@@ -152,13 +181,14 @@ esp32-multitask-av-terminal/
 
 | 模块 | 型号/说明 | 关键参数 |
 |---|---|---|
-| 音频编解码 | ES8311 | I2C 控制，I2S 数据，16 kHz / 16 bit / 单声道 PCM |
+| 音频编解码 | ES8311 | I2S0 全双工，16 kHz / 16 bit / 单声道 PCM，功放使能 GPIO7 |
 | 功放 | GPIO 控制（源码仅体现 PA 引脚，未硬编码型号） | PA pin = GPIO7 |
-| 显示屏 | ST7789V | SPI2，320×240，RGB565，20 MHz |
-| 摄像头 | OV2640 | DVP，QVGA 320×240，JPEG/RGB565，XCLK 20 MHz |
-| 存储 | SDMMC 1-bit + FATFS | 挂载点 `/sdcard` |
-| 状态灯 | WS2812 ×2 | RMT，DIN = GPIO46 |
-| 按键 | ADC 按键 | SW2 / SW3，ADC1_CH7 |
+| 显示屏 | ST7789V | SPI2，320×240，RGB565，**40 MHz**，LVGL 双缓冲，一帧刷屏约 31 ms |
+| 摄像头 | OV2640 | DVP，QVGA 320×240 JPEG，XCLK 20 MHz，JPEG 质量 12，`fb_count=3`，应用侧限速 30 fps |
+| 存储 | SDMMC 1-bit + FATFS | 挂载点 `/sdcard`，**40 MHz**（失败自动 40→20→10→5 MHz） |
+| 状态灯 | WS2812 ×2 | RMT，DIN = GPIO46；LED2 = 索引 0（靠近 DIN） |
+| 按键 | ADC 分压按键网络 | ADC1_CH7：SW2 = 0~500 mV，SW3 = 1300~1800 mV |
+| 网络 | Wi-Fi STA + HTTP 80 + TCP 8080 | IP 由路由器 DHCP 分配 |
 
 ### 引脚表
 
@@ -171,7 +201,7 @@ esp32-multitask-av-terminal/
 | OV2640 DVP | XCLK=GPIO37、VSYNC=GPIO41、HREF=GPIO39、PCLK=GPIO34 |
 | OV2640 数据位 | D7=GPIO38、D6=GPIO36、D5=GPIO35、D4=GPIO33、D3=GPIO10、D2=GPIO12、D1=GPIO11、D0=GPIO9 |
 | 摄像头 SCCB | 与 ES8311 共用 I2C0；SIOD/SIOC 置 -1，PWDN/RESET 无 GPIO 控制 |
-| SD 卡 | SDMMC Slot1，1-bit：CLK=GPIO14、CMD=GPIO13、D0=GPIO15，无 CD；默认 20 MHz，失败降 10/5 MHz |
+| SD 卡 | SDMMC Slot1，1-bit：CLK=GPIO14、CMD=GPIO13、D0=GPIO15，无 CD；40 MHz，失败自动降 20/10/5 MHz |
 | WS2812 | DIN=GPIO46，2 颗级联 |
 | ADC 按键 | SW2 约 0–500 mV，SW3 约 1300–1800 mV |
 | PSRAM | CLK IO=GPIO30、CS IO=GPIO26 |
@@ -184,34 +214,43 @@ esp32-multitask-av-terminal/
 
 ### `app_main()` 初始化顺序
 
-1. 创建 `sr→encoder`、`encoder→ws`、`ws→decoder` 三个 PSRAM 环形缓冲。
-2. 创建 WebSocket 事件组，注册唤醒、VAD、文本帧、二进制音频帧回调。
-3. 初始化三模式仲裁、ADC 按键、LVGL 并刷新标题。
-4. 初始化 SD、OTA、Wi-Fi、SNTP 校时、云端激活、ES8311 音频。
-5. 摄像头默认不上电初始化，只在进入监控模式时按需启动。
-6. 初始化预览视图、状态灯、门铃、录像、SR、Opus 编解码、WebSocket 和 HTTP 服务。
-7. 创建 WebSocket 音频发送任务。
-8. 调用 `xiaozhi_ota_mark_valid()`，取消启动失败自动回滚。
+1. `create_all_ring_buffer()`：创建 `sr2encoder`、`encoder2ws`、`ws2decoder` 三个 PSRAM 环形缓冲。
+2. `appmode_init()`：创建模式仲裁任务与请求队列。
+3. `adc_button_init()`：注册 SW2/SW3 单击、长按、双击回调。
+4. `xiaozhi_lvgl_init()` → `appmode_refresh_ui()`：LCD 40 MHz + LVGL 初始化，标题显示当前模式。
+5. `sdcard_init()`：挂载 `/sdcard`，建立 `xiaozhi/*` 目录，启动 `sd_monitor`。
+6. `ota_init()` → `lvgl_set_version(V5.0)` → `wifi_init()`（阻塞到拿到 IP）。
+7. `time_start()` → `active_init()`（小程序激活）→ `audio_init()`（ES8311）。
+8. `camview_init()` → `led_init()` → `doorbell_init()` → `recorder_init()`。
+9. `sr_init()` → `encoder_init()` → `decoder_init()` → `ws_init()`。
+10. `http_init()`（80）→ `net_init()`（8080）。
+11. 创建 `xiaozhi_ws_send_audio_task`。
+12. `xiaozhi_ota_mark_valid()`：取消启动失败自动回滚。
 
 ### 主要 FreeRTOS 任务
 
 | 任务名 | 功能 | 栈 | 优先级 | 核心 |
 |---|---|---:|---:|---:|
-| `appmode` | 三模式仲裁队列 | 4 KB | HIGH(4) | 0 |
-| `xiaozhi_sr_feed_task` | ES8311 音频喂给 AFE | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_sr_fetch_task` | 唤醒/VAD/PCM 输出 | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_audio_encoder_task` | PCM → Opus | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_audio_decoder_task` | Opus → PCM | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_ws_send_audio_task` | 发送 Opus 至 WebSocket | 16 KB | AUDIO(5) | 1 |
-| `cam_preview` | 摄像头预览与帧分发 | 8 KB | NORMAL(3) | 0 |
-| `recorder` | MJPEG-AVI 写盘 | 6 KB | LOW(2) | 0 |
-| `doorbell` | 门铃事件处理 | 4 KB | NORMAL(3) | 0 |
-| `sd_monitor` | SD 插拔与重挂载守护 | 4 KB | LOWEST(1) | 0 |
-| `time` | SNTP 后每秒刷新时间 | 4 KB | LOW(2) | 0 |
-| `http_stream` | MJPEG 流发送 | 5 KB | NORMAL(3) | 0 |
-| `led_follow` | 摄像头状态轮询与 WS2812 控制 | 2.5 KB | LOW(2) | 0 |
+| `xiaozhi_sr_feed_task` | I2S 读 MIC → AFE feed | 32 KB | AUDIO(5) | 1 |
+| `xiaozhi_sr_fetch_task` | AFE fetch → 唤醒词 / VAD 回调 | 32 KB | AUDIO(5) | 1 |
+| `xiaozhi_audio_encoder_task` | PCM → Opus → 环形缓冲 | 32 KB | AUDIO(5) | 1 |
+| `xiaozhi_audio_decoder_task` | Opus → PCM → I2S 播放 | 32 KB | AUDIO(5) | 1 |
+| `xiaozhi_ws_send_audio_task` | 环形缓冲取 Opus → WebSocket 发送 | 16 KB | AUDIO(5) | 1 |
+| `taskLVGL` | LVGL 定时器/刷新（`task_max_sleep_ms=500`） | 8 KB | 4 | 不绑定 |
+| `appmode` | 串行执行 enter/exit/trigger 模式钩子 | 4 KB | HIGH(4) | 0 |
+| `cam_preview` | 摄像头采集 + tap 分发（录像/推流/显示） | 8 KB | NORMAL(3) | 0 |
+| `cam_disp` | JPEG 解码 + 缩放 + 水印 + 交给 LVGL | 8 KB | LOW(2) | 1 |
+| `doorbell` | 响铃、事件编号、录像起停 | 4 KB | NORMAL(3) | 0 |
+| `http_stream` | `/stream` MJPEG 发送任务 | 5 KB | NORMAL(3) | 0 |
+| `recorder` | AVI 封装与 SD 写盘（唯一写卡任务） | 6 KB | LOW(2) | 0 |
+| `xiaozhi_net` | TCP 8080 高速通道（`LS/DEL/GET/PUT`） | 6 KB | LOW(2) | 0 |
+| `time` | SNTP 校时 + 屏幕时间刷新 | 4 KB | LOW(2) | 0 |
+| `led_follow` | 灯效跟随（`XIAOZHI_LED_FOLLOW_CAMVIEW`） | 2.5 KB | LOW(2) | 0 |
+| `sd_monitor` | 拔卡/重插探测、自动重挂载 | 4 KB | LOWEST(1) | 0 |
+| `cam_task` | esp32-camera DVP DMA 取帧、VSYNC 中断处理 | 4 KB | 依组件 | 依组件 |
+| `httpd` | esp_http_server 网页/HTTP API 主任务 | Kconfig 默认 | 依组件 | 依组件 |
 
-所有业务任务统一通过 `xiaozhi_task_create()` 创建：优先把栈放到 PSRAM，失败时回落内部 RAM。LVGL 任务与定时器由 `esp_lvgl_port` 管理。
+所有业务任务统一通过 `xiaozhi_task_create()` 创建：栈优先分配在 PSRAM，失败自动回落内部 RAM；栈大小与优先级只使用 `xiaozhi_common.h` 中的枚举，不写魔法数字。任务体内不得调用会禁用 cache 的 flash 操作（如 `spi_flash` 写、`nvs_commit`）。核分配原则：core1 主要留给语音链路，`cam_disp` 作为可被抢占的解码任务放 core1 低优先级；其余业务一律 core0。
 
 ### 音频数据流
 
@@ -238,17 +277,20 @@ ES8311 MIC
 ### 视频数据流
 
 ```text
-OV2640（QVGA JPEG）
-  → cam_preview
-      ├→ LVGL 全屏预览
-      ├→ recorder（MJPEG-AVI → /sdcard/DCIM/<日期>）
-      └→ xiaozhi_http /stream（MJPEG multipart）
+OV2640（QVGA JPEG，传感器约 50 fps，应用侧取帧限速 30 fps）
+  → cam_preview（core0）
+      ├→ tap0 recorder：24 fps 节流 → 帧池 → AVI 写盘（/sdcard/xiaozhi/record/<日期>/REC_*.avi）
+      ├→ tap1 http_stream：15 fps 节流 → 2 帧环形缓冲 → /stream（multipart MJPEG）
+      └→ 显示：15 fps 拷帧 → cam_disp（core1）
+                              → esp_jpeg_decode → 缩放 → 时间水印 → xiaozhi_lvgl_video_update()
 ```
 
-- 预览目标 10 fps，录像目标 8 fps，录像每 3 分钟切片。
-- HTTP 流复用摄像头预览帧，不单独再次抓帧，避免拖慢本地预览。
-- 只有监控模式下 `/stream` 有视频源，其它模式返回 503。
-- 同一时刻只服务一个 MJPEG 预览客户端。
+- 摄像头输出上限 30 fps，画面刷新目标 15 fps，推流目标 15 fps（2 帧缓冲）。
+- 门铃事件录像与监控连续录像均为 24 fps；录像每 3 分钟切片，AVI 每 3 秒回填头并 `fsync`。
+- 卡满保护：每 5 秒检查剩余空间，低于 500 MB 时按时间从旧到新删除 `xiaozhi/record`、`xiaozhi/door` 下文件。
+- 采集与显示已解耦：`cam_disp` 拿不到 LVGL 锁时直接丢帧，绝不阻塞采集。
+- HTTP 流复用摄像头预览帧，不单独再次抓帧；只有监控模式下 `/stream` 有视频源，其它模式返回 503，同一时刻只服务一个预览客户端。
+- 退出监控模式时摄像头保持初始化不 deinit（本板 OV2640 无 PWDN/RESET，deinit 后二次 init 会 SCCB 超时）。
 
 ---
 
@@ -256,16 +298,16 @@ OV2640（QVGA JPEG）
 
 三种模式由 `xiaozhi_appmode` 统一仲裁，互斥运行：同一时刻只有一个模式处于 active 状态。各模块通过 `xiaozhi_appmode_register()` 注册 `enter/exit/trigger` 钩子，进入按注册顺序执行，退出按相反顺序执行。
 
-| 入口 | 行为 |
-|---|---|
-| SW2 单击 | 循环切换：语音 → 门铃 → 监控 → 语音 |
-| SW2 长按 | 触发门铃；若不在门铃模式则先切到门铃模式 |
-| SW2 双击 | 打开/关闭设备详情页（版本 / Flash / PSRAM / SD） |
-| SW3 单击 | 显示/隐藏屏幕底部推流地址 |
-| SW3 长按 | 清除 Wi-Fi 配网信息并重启，需重新扫码配网 |
-| 语音 `Mode.SetMode` | 云端 IoT 指令切换模式 |
-| ASR 文本兜底 | 云端未下发 IoT 指令时，用识别文本关键词切模式（默认开启） |
-| HTTP `/api/mode?set=...` | 上位机或浏览器远程切换模式 |
+| 物理键 / 入口 | 电压区间 | 行为 | 编译开关 |
+|---|---|---|---|
+| SW2 单击 | 0–500 mV | 循环切换：语音 → 门铃 → 监控 → 语音 | `XIAOZHI_APPMODE_SW2_SINGLE_SWITCH=1` |
+| SW2 长按 | 0–500 mV | 触发门铃；已在该模式则重复按铃 | `XIAOZHI_APPMODE_SW2_LONG_DOORBELL=1` |
+| SW2 双击 | 0–500 mV | 打开/关闭设备详情页（版本 / Flash / 当前 OTA 槽 / PSRAM / SD） | `XIAOZHI_APPMODE_SW2_DOUBLE_DETAIL=1` |
+| SW3 单击 | 1300–1800 mV | 显示/隐藏屏幕底部推流地址 | `XIAOZHI_APPMODE_SW3_SINGLE_SWITCH=0`（置 1 改为切模式） |
+| SW3 长按 | 1300–1800 mV | 清除 Wi-Fi 配网信息并重启配网 | 始终生效 |
+| 语音 `Mode.SetMode` | — | 云端 IoT 指令切换模式 | — |
+| ASR 文本兜底 | — | 关键词「切换/切到/换到/进入 + 语音/门铃/监控」切模式 | `XIAOZHI_APPMODE_STT_FALLBACK=1` |
+| HTTP `/api/mode?set=...` | — | 上位机或浏览器远程切换 `voice` / `doorbell` / `monitor` | — |
 
 编译期开关位于 `main/app/xiaozhi_appmode.h`：
 
