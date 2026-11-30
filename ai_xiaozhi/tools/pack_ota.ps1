@@ -1,11 +1,11 @@
 # =============================================================================
-# 打包 OTA 升级包（默认出 V1.0 / V2.0 两个包）
+# 打包 OTA 升级包（默认出 V5.0 / V6.0 两个包）
 #
 # 用法（任选一种）：
 #   powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1
-#   powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1 -Versions 1.0.0,2.0.0,3.0.0
+#   powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1 -Versions 5.0.0,6.0.0
 #
-# 产物：<工程根>\OTA\ai_xiaozhi_V1.0.bin、ai_xiaozhi_V2.0.bin
+# 产物：<工程根>\OTA\ai_xiaozhi_V5.0.bin、ai_xiaozhi_V6.0.bin
 #   - 包就是 build\esp32_aixiaozhi.bin（app 分区镜像，不是 merge 出来的全片镜像）
 #   - 设备端设备详情页（SW2 双击）/ App OTA 列表都会显示镜像里的版本号
 #
@@ -13,9 +13,9 @@
 #       全程不改源文件；最后会再编译一次默认版本，让 build\ 不残留在 V2.0。
 # =============================================================================
 param(
-    [string[]]$Versions = @('1.0.0', '2.0.0'),
+    [string[]]$Versions = @('5.0.0', '6.0.0'),
     [string]$IdfProfile = 'C:\Espressif\tools\Microsoft.v5.3.4.PowerShell_profile.ps1',
-    [string]$DefaultVer = '1.0.0',
+    [string]$DefaultVer = '5.0.0',
     [switch]$KeepLast
 )
 
