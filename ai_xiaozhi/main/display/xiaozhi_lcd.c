@@ -4,7 +4,10 @@
 
 #define LCD_HOST SPI2_HOST
 #define PARALLEL_LINES 16
-#define EXAMPLE_LCD_PIXEL_CLOCK_HZ (20 * 1000 * 1000)
+/* 2026-11-30：20MHz → 40MHz。320x240 RGB565 一帧 153KB，20MHz 理论刷一屏就要 61ms，
+ * 是监控模式显示（以及解耦前录像/推流）的主要瓶颈；40MHz 降到 ~31ms。
+ * ST7789 支持 40MHz 以上；若屏花/闪，先降回 30MHz。 */
+#define EXAMPLE_LCD_PIXEL_CLOCK_HZ (40 * 1000 * 1000)
 #define EXAMPLE_LCD_BK_LIGHT_ON_LEVEL 1
 #define EXAMPLE_LCD_BK_LIGHT_OFF_LEVEL !EXAMPLE_LCD_BK_LIGHT_ON_LEVEL
 #define EXAMPLE_PIN_NUM_DATA0 48 /*!< for 1-line SPI, this also refereed as MOSI */

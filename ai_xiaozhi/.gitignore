@@ -20,6 +20,7 @@
 # Build artifacts and directories
 **/build/
 build/
+.vscode/
 *.o
 *.a
 *.out
@@ -31,7 +32,7 @@ build/
 *.map
 flasher_args.json # Generated in build directory
 sdkconfig.old
-sdkconfig
+sdkconfig.before.binsize
 
 # ESP-IDF dependencies
 # For older versions or manual component management

@@ -22,11 +22,14 @@ import java.util.regex.Pattern;
  *   GET /api/list?dir=xxx        目录 JSON（新固件；旧固件回退解析 /list 的 HTML）
  *   GET /stream                  MJPEG 流
  *   GET /download?path=xxx       下载文件
+ *   POST /api/delete?path=xxx    删除文件；目录由下位机递归删除其中全部内容
  * 所有方法都是阻塞调用，必须在子线程执行。
  */
 public final class XiaozhiApi {
 
     private static final int TIMEOUT_MS = 4000;
+    /** 删除目录可能要删上千个文件（FATFS 逐项 unlink），读超时放宽 */
+    private static final int DELETE_TIMEOUT_MS = 30000;
 
     private XiaozhiApi() {
     }
@@ -125,6 +128,24 @@ public final class XiaozhiApi {
         return baseUrl + "/download?path=" + urlEncode(relPath);
     }
 
+    /**
+     * 删除板子上的文件或目录：POST /api/delete?path=...
+     * 目录由下位机递归删除其中所有文件与子目录，返回实际删除的条目数。
+     */
+    public static int deletePath(String baseUrl, String relPath) throws IOException {
+        String body = httpPost(baseUrl + "/api/delete?path=" + urlEncode(relPath));
+        try {
+            JSONObject o = new JSONObject(body);
+            int deleted = o.optInt("deleted", 0);
+            if (!o.optBoolean("ok", false)) {
+                throw new IOException("删除未完成，失败 " + o.optInt("failed", 0) + " 项（已删 " + deleted + " 项）");
+            }
+            return deleted;
+        } catch (org.json.JSONException e) {
+            throw new IOException("删除失败：设备返回异常");
+        }
+    }
+
     private static String httpGet(String urlText) throws IOException {
         HttpURLConnection conn = null;
         try {
@@ -138,19 +159,65 @@ public final class XiaozhiApi {
                 throw new IOException("HTTP " + code);
             }
             try (InputStream in = conn.getInputStream()) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream(8192);
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                }
-                return bos.toString("UTF-8");
+                return readAll(in);
             }
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
         }
+    }
+
+    /**
+     * 无请求体的 POST。删除目录可能删上千个文件，读超时单独放宽；
+     * 设备用 500 表示"部分失败"，正文里仍带 deleted/failed，所以一并返回给调用方解析。
+     */
+    private static String httpPost(String urlText) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlText).openConnection();
+            conn.setConnectTimeout(TIMEOUT_MS);
+            conn.setReadTimeout(DELETE_TIMEOUT_MS);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Connection", "close");
+            conn.setDoOutput(false);
+            int code = conn.getResponseCode();
+            String body;
+            InputStream err = code >= 400 ? conn.getErrorStream() : null;
+            if (err != null) {
+                try (InputStream in = err) {
+                    body = readAll(in);
+                }
+            } else {
+                try (InputStream in = conn.getInputStream()) {
+                    body = readAll(in);
+                }
+            }
+            if (code == HttpURLConnection.HTTP_OK || code == HttpURLConnection.HTTP_INTERNAL_ERROR) {
+                return body;
+            }
+            if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+                throw new IOException("文件或目录已不存在");
+            }
+            if (code == HttpURLConnection.HTTP_UNAVAILABLE) {
+                throw new IOException("SD 卡忙，请稍后重试");
+            }
+            throw new IOException("HTTP " + code + (body.isEmpty() ? "" : " " + body));
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static String readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(8192);
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            bos.write(buf, 0, n);
+        }
+        return bos.toString("UTF-8");
     }
 
     private static String urlEncode(String s) {

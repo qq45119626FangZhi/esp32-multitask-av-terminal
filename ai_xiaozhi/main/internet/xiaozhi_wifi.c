@@ -1,5 +1,7 @@
 #include "xiaozhi_wifi.h"
 
+#include "esp_wifi.h"
+
 void xiaozhi_wifi_nvs_init(void);
 static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data);
 static void get_device_service_name(char *service_name, size_t max);
@@ -53,16 +55,28 @@ void xiaozhi_wifi_init(void)
       .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM // 声明配网结束以后，清除和BLE相关的数据
   };
   // 配网的初始化配置生效
-  wifi_prov_mgr_init(config);
+  esp_err_t prov_init_err = wifi_prov_mgr_init(config);
+  if (prov_init_err != ESP_OK)
+  {
+    /* BLE 协议栈初始化失败（内存不足/控制器未使能等）时，后面画出来的二维码是废码：
+     * 手机端根本扫不到设备 */
+    ESP_LOGE(TAG, "wifi_prov_mgr_init failed: 0x%x -> BLE prov unavailable", (unsigned)prov_init_err);
+  }
 
   bool provisioned = false;
   // 检查是否已经配网
-  wifi_prov_mgr_is_provisioned(&provisioned);
+  esp_err_t prov_st_err = wifi_prov_mgr_is_provisioned(&provisioned);
+  if (prov_st_err != ESP_OK)
+  {
+    ESP_LOGE(TAG, "wifi_prov_mgr_is_provisioned failed: 0x%x, assume not provisioned", (unsigned)prov_st_err);
+    provisioned = false;
+  }
 
   // 没有配网
   if (!provisioned)
   {
-    ESP_LOGI(TAG, "Starting provisioning");
+    /* WARN 级别：日志编译级别为 WARN 时 INFO 会被裁掉，配网状态必须可见 */
+    ESP_LOGW(TAG, "Starting provisioning (not provisioned)");
 
     char service_name[12]; // PROV_010203
     // 获取设备名称： MAC地址 PROV_010203
@@ -101,14 +115,27 @@ void xiaozhi_wifi_init(void)
     // 设置设备的UUID， UUID可以作为当前设备的唯一标识
     wifi_prov_scheme_ble_set_service_uuid(custom_service_uuid);
     // 开始配网
-    wifi_prov_mgr_start_provisioning(security, (const void *)sec_params, service_name, service_key);
-    // 将二维码输出在控制台
+    /* 必须检查返回值：BLE/协议栈初始化失败时，这里返回错误，
+     * 但二维码如果照样画出来，就会出现"屏幕有码、手机扫不到设备"的假象。 */
+    esp_err_t prov_err = wifi_prov_mgr_start_provisioning(security, (const void *)sec_params,
+                                                          service_name, service_key);
+    if (prov_err != ESP_OK)
+    {
+      ESP_LOGE(TAG, "start provisioning failed: 0x%x -> BLE advertising NOT started", (unsigned)prov_err);
+    }
+    else
+    {
+      /* 用 WARN 级别：当前固件把日志编译级别降到了 WARN，INFO 会被裁掉，
+       * 而配网是现场最需要看得见的一条状态 */
+      ESP_LOGW(TAG, "provisioning started, BLE name=%s", service_name);
+    }
+    // 将二维码输出在控制台（返回值失败时二维码仍会显示，便于对照日志排查）
     wifi_prov_print_qr(service_name, username, pop, PROV_TRANSPORT_BLE);
   }
   // 已经配网
   else
   {
-    ESP_LOGI(TAG, "Already provisioned, starting Wi-Fi STA");
+    ESP_LOGW(TAG, "Already provisioned, starting Wi-Fi STA (BLE not advertising)");
     // 清除之前的配网初始化相关数据
     wifi_prov_mgr_deinit();
   }
@@ -133,6 +160,24 @@ void xiaozhi_wifi_init(void)
   // ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
   // 启动wifi
   ESP_ERROR_CHECK(esp_wifi_start());
+
+  /* 局域网大流量传输（HTTP 下载/上传、上位机 TCP 通道）必须关掉 WiFi 省电：
+   * 默认 WIFI_PS_MIN_MODEM 会让空口按 DTIM 周期休眠，TCP 窗口频繁"停等"，
+   * 实测上下行吞吐会被压到 1/3 以下且抖动明显。本机常电供电，代价可接受。
+   * 失败不影响连接，只影响吞吐，所以按告警处理。 */
+  esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+  if (ps_err != ESP_OK)
+  {
+    ESP_LOGW(TAG, "esp_wifi_set_ps(NONE) failed: %s (throughput may drop)", esp_err_to_name(ps_err));
+  }
+  else
+  {
+    ESP_LOGI(TAG, "wifi power save disabled (WIFI_PS_NONE)");
+  }
+
+  /* 曾经试过 esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11N) 来避免速率
+   * 掉到 11b/g：实测（2026-11-28）下载 142 KB/s → 104 KB/s，反而更差，
+   * 说明瓶颈不在速率档位，已回退，保持 b/g/n 全开。 */
 
   ESP_LOGI(TAG, "wifi_init_sta finished");
 
@@ -190,6 +235,19 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     // ! 删除配网的二维码
     xiaozhi_lvgl_delete_qrcode();
     s_retry_num = 0;
+    /* 实验（2026-11-30）：强制固定 802.11n MCS7 发送速率，用来判断"速率自适应选了低档"
+     * 是不是大文件传输只有 ~100KB/s 的原因。若强制后吞吐明显上升就保留，
+     * 否则回退（固定速率在弱信号下会加剧丢包）。 */
+    /* 试过强制 esp_wifi_config_80211_tx_rate(MCS7_LGI)，本机返回错误（不支持），已移除 */
+
+    /* 省电模式在初始化阶段设置过一次，这里在拿到 IP 后再设一次并读回实际值：
+     * 若驱动把它改回 MIN_MODEM，ACK 会被拖到 DTIM 周期，TCP 窗口就会"停等"，
+     * 这正是大文件只有 1~2 Mbps 的典型表现。 */
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    wifi_ps_type_t ps_now = WIFI_PS_MIN_MODEM;
+    if (esp_wifi_get_ps(&ps_now) == ESP_OK) {
+        ESP_LOGW(TAG, "wifi ps now=%d (0=NONE 1=MIN_MODEM 2=MAX_MODEM)", (int)ps_now);
+    }
     // 一旦获取到IP说明联网成功，主动修改事件标志组的对应的标志位
     xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
   }
@@ -243,10 +301,10 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     switch (event_id)
     {
     case PROTOCOMM_TRANSPORT_BLE_CONNECTED:
-      ESP_LOGI(TAG, "BLE transport: Connected!");
+      ESP_LOGW(TAG, "BLE transport: Connected!");
       break;
     case PROTOCOMM_TRANSPORT_BLE_DISCONNECTED:
-      ESP_LOGI(TAG, "BLE transport: Disconnected!");
+      ESP_LOGW(TAG, "BLE transport: Disconnected!");
       break;
     default:
       break;
@@ -275,9 +333,15 @@ static void event_handler(void *arg, esp_event_base_t event_base,
 
 static void get_device_service_name(char *service_name, size_t max)
 {
-  uint8_t eth_mac[6];
+  uint8_t eth_mac[6] = {0};
   const char *ssid_prefix = "PROV_";
-  esp_wifi_get_mac(WIFI_IF_STA, eth_mac); // PROV_010203
+  esp_err_t mac_err = esp_wifi_get_mac(WIFI_IF_STA, eth_mac); // PROV_010203
+  if (mac_err != ESP_OK)
+  {
+    /* MAC 读不到时广播名会变成 PROV_000000，手机端仍然能看到设备，
+     * 但名字对不上二维码/日志，会误判成"没广播" */
+    ESP_LOGE(TAG, "esp_wifi_get_mac failed: 0x%x", (unsigned)mac_err);
+  }
   snprintf(service_name, max, "%s%02X%02X%02X",
            ssid_prefix, eth_mac[3], eth_mac[4], eth_mac[5]);
 }
@@ -304,9 +368,6 @@ static void wifi_prov_print_qr(const char *name, const char *username, const cha
   }
 
   ESP_LOGI(TAG, "Scan this QR code from the provisioning application for Provisioning.");
-  // ! 显示二维码至控制台
-  // esp_qrcode_config_t cfg = ESP_QRCODE_CONFIG_DEFAULT();
-  // esp_qrcode_generate(&cfg, payload);
   // ! 提示用户扫码配网
   xiaozhi_lvgl_set_title("请扫码配网");
   // ! 显示二维码至LCD屏幕
@@ -316,9 +377,25 @@ static void wifi_prov_print_qr(const char *name, const char *username, const cha
 /* 清除配网信息 */
 void xiaozhi_wifi_reset(void)
 {
-  // 清除配网信息
+  ESP_LOGW(TAG, "resetting provisioning info ...");
+  /* 注意：esp_wifi_restore() 只清 WiFi 驱动自己的 NVS(nvs.net80211)，
+   * 配网管理器的 "provisioned" 标记存在 wifi_prov 命名空间里，
+   * 只调 esp_wifi_restore() 会出现"以为重置了，重启却直接进 STA 不再广播"的情况。 */
+  nvs_handle_t prov_handle;
+  esp_err_t err = nvs_open("wifi_prov", NVS_READWRITE, &prov_handle);
+  if (err == ESP_OK)
+  {
+    ESP_ERROR_CHECK(nvs_erase_all(prov_handle));
+    ESP_ERROR_CHECK(nvs_commit(prov_handle));
+    nvs_close(prov_handle);
+    ESP_LOGW(TAG, "wifi_prov namespace erased (provisioned flag cleared)");
+  }
+  else
+  {
+    ESP_LOGE(TAG, "nvs_open(wifi_prov) failed: 0x%x", (unsigned)err);
+  }
+  // 清除 WiFi 配置（SSID/密码）
   esp_wifi_restore();
   // 重启整个程序
   esp_restart();
-  ESP_LOGI(TAG, "清除配网信息...");
 }

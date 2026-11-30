@@ -1,0 +1,31 @@
+# esp-dl 编译期算子裁剪清单（包体积优化 P0）
+#
+# 背景（2026-11-28 实测）：
+#   libespressif__esp-dl.a 占 bin 795 KB（771 KB flash code），其中
+#   - dl_module_creator.cpp.obj  187 KB：77 个算子的注册表
+#   - dl_tie728_*_conv2d.S 等     约 435 KB：全套 conv 汇编核
+#   整条链的链接起点是 dl::Model::Model()（dl_model_base.cpp），而它只被
+#   esp-sr 的 wakenet10 驱动引用：
+#     libwakenet.a(wakenetx.cpp.obj) -> dl::Model::Model()/minimize()
+#   本工程实际使用的是 wakenet9l（CONFIG_SR_WN_WN9_...），驱动
+#   wakenet9l_quantized.c.obj 走 esp-sr 自带的 dl_lib 引擎（dl_nn_*/dl_conv_queue_*），
+#   既不构造 dl::Model 也不创建任何 dl::module —— 即上面整条 NN 链在运行时是死代码，
+#   只因为 esp_wn_models.c 的模型表把 wn10 入口一起链进来才被拖入固件。
+#
+# 因此这里只保留"链接期真正被引用"的算子：
+#   GRU               -> dl/base/dl_base_dotprod.cpp + dl_tie728_dotprod.S
+#                        （dl::base::dotprod 被 wakenet 的特征/触发代码直接调用）
+#   RequantizeLinear  -> dl/base/dl_base_requantize_linear.cpp
+#                        （dl::TensorBase::assign 的反量化路径引用
+#                          dl::base::requantize_linear<> / get_requantize_operation_args）
+#   其余算子（Conv/Gemm/... 以及它们的汇编核）全部不编不链。
+#
+# 维护约定：
+#   1) 以后如果改用/新增 ESP-DL flatbuffer 模型（例如换成 wakenet10 或自训模型），
+#      必须把该模型用到的 op_type 追加到下面 ops 里，否则模型加载时会报
+#      "Do not support xxx, please implement and register it first."
+#      可用的 op_type 见 managed_components/espressif__esp-dl/spec/ops.yml。
+#   2) 只做语音唤醒（wakenet9）时不需要改动本文件。
+ops:
+  - GRU
+  - RequantizeLinear

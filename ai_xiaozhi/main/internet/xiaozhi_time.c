@@ -79,7 +79,7 @@ static void time_task(void *arg)
     }
 
     if (s_synced && xiaozhi_time_format(buf, sizeof(buf))) {
-        ESP_LOGI(TAG, "synced: %s (epoch=%lld)", buf, (long long)time(NULL));
+        ESP_LOGI(TAG, "synced: %s (epoch=%ld)", buf, (long)time(NULL));
     } else {
         ESP_LOGW(TAG, "time not synced, screen keeps \"--\"");
     }

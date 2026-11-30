@@ -41,13 +41,13 @@
 #define XIAOZHI_DOORBELL_FADE_MS     8   /* 淡入淡出，避免起落爆音 */
 #define XIAOZHI_DOORBELL_AMPLITUDE   9000
 
-/* 门铃事件日志（与 SD 模块的目录约定一致，循环覆盖只清理 DCIM，不碰 LOG） */
-#define XIAOZHI_DOORBELL_LOG_PATH "/sdcard/LOG/event.csv"
+/* 门铃事件日志（与 SD 模块的目录约定一致；log 目录不参与循环覆盖，不会被自动清理） */
+#define XIAOZHI_DOORBELL_LOG_PATH XIAOZHI_SD_LOG_DIR "/event.csv"
 
 /* 界面提示文案 */
 #define XIAOZHI_DOORBELL_TEXT_FIRST  "有人按门铃"
 #define XIAOZHI_DOORBELL_TEXT_REPEAT "门铃再次按下"
-#define XIAOZHI_DOORBELL_TEXT_IDLE   "你好，我是小智"
+#define XIAOZHI_DOORBELL_TEXT_IDLE   XIAOZHI_LVGL_WELCOME_TEXT
 #define XIAOZHI_DOORBELL_EMOJI       "surprised"
 #define XIAOZHI_DOORBELL_EMOJI_IDLE  "neutral"
 

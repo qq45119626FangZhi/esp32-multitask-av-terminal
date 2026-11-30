@@ -313,7 +313,8 @@ esp_err_t xiaozhi_camera_snapshot(const char *tag)
         char dir[96];
         char path[160];
         xiaozhi_camera_make_path(tag, dir, sizeof(dir), path, sizeof(path));
-        (void)xiaozhi_sdcard_ensure_dir(dir);
+        /* 逐级建：<root>/<日期> 的两级目录一次建出来，父目录被手工删掉也能自愈 */
+        (void)xiaozhi_sdcard_ensure_path(dir);
 
         FILE *fp = fopen(path, "wb");
         if (fp == NULL) {

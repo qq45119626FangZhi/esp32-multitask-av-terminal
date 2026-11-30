@@ -43,8 +43,10 @@
 #define XIAOZHI_CAMVIEW_FULL_W      320
 #define XIAOZHI_CAMVIEW_FULL_H      240
 
-/* 全屏预览刷新率（帧/秒）：决策记录要求预览底线 10fps */
-#define XIAOZHI_CAMVIEW_FULL_FPS    10
+/* 全屏预览刷新率（帧/秒）：决策记录要求预览底线 10fps。
+ * 2026-11-30 提到 15：LCD SPI 由 20MHz 提到 40MHz 后刷屏时间减半，
+ * 且采集与显示已解耦，这里只限制"画面刷新"，不再拖累录像/推流。 */
+#define XIAOZHI_CAMVIEW_FULL_FPS    15
 
 /* 缩放映射表最大宽度（取叠加/全屏两者较大值） */
 #define XIAOZHI_CAMVIEW_MAX_W       320
@@ -116,3 +118,7 @@ typedef void (*xiaozhi_camview_frame_cb_t)(const uint8_t *jpeg, size_t len, int 
 /* 注册/注销订阅者（cb=NULL 表示注销该槽位）；线程安全，可在任意任务调用。
  * 仅在帧格式为 JPEG 时回调（RGB565 帧无法直接落盘/推流）。 */
 esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb, void *ctx);
+
+/* 最近统计窗口（5 s）的实测采集帧率 ×10（如 276 = 27.6fps）。0 表示还没跑满一个窗口。
+ * 采集已与显示解耦，这个值才是录像/推流可达的帧率上限。 */
+uint32_t xiaozhi_camview_grab_fps_x10(void);

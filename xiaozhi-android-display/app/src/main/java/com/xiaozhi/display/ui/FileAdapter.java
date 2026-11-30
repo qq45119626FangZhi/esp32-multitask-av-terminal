@@ -17,6 +17,9 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.Holder> {
 
     public interface OnEntryClick {
         void onClick(SdEntry entry);
+
+        /** 长按：删除文件/目录（目录连带其中全部内容） */
+        void onLongClick(SdEntry entry);
     }
 
     private final List<SdEntry> items = new ArrayList<>();
@@ -50,6 +53,10 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.Holder> {
                 entry.isDir() ? com.xiaozhi.display.R.color.accent : com.xiaozhi.display.R.color.textMain));
         holder.binding.tvSize.setText(entry.getSizeText());
         holder.binding.getRoot().setOnClickListener(v -> listener.onClick(entry));
+        holder.binding.getRoot().setOnLongClickListener(v -> {
+            listener.onLongClick(entry);
+            return true;
+        });
     }
 
     @Override

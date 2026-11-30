@@ -38,8 +38,16 @@
 /* 状态灯绿色亮度（0~255），WS2812 很亮，96 已足够醒目 */
 #define XIAOZHI_LED_BRIGHT_G        96
 
-/* 1 = 自动跟随摄像头画面状态（监控模式点亮 LED2 绿色，其它模式熄灭） */
-#define XIAOZHI_LED_FOLLOW_CAMVIEW  1
+/* 门铃事件录像状态灯颜色（2026-11-30 由绿色改为白灯，取最大亮度）：
+ * WS2812 三通道全 255 = 白光最亮，单颗约 60mA，事件录像期间只亮 20s，功耗可接受。 */
+#define XIAOZHI_LED_EVENT_R         255
+#define XIAOZHI_LED_EVENT_G         255
+#define XIAOZHI_LED_EVENT_B         255
+
+/* 0 = 不再跟随监控模式摄像头画面（需求变更 2026-11-30）：
+ *     LED2 改由门铃事件录像控制（开始录制点亮、20 s 结束熄灭、切模式熄灭），
+ *     监控模式不再点亮/熄灭任何状态灯。仅保留灯珠驱动与 xiaozhi_led_set() 接口。 */
+#define XIAOZHI_LED_FOLLOW_CAMVIEW  0
 
 /* 跟随轮询周期（ms）：模式切换后最长这么多毫秒点亮/熄灭 */
 #define XIAOZHI_LED_POLL_MS         200

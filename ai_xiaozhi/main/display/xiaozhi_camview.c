@@ -50,6 +50,28 @@ static volatile bool s_visible = false;
 static TaskHandle_t s_task = NULL;
 static SemaphoreHandle_t s_task_done = NULL;
 
+/* 最近一个统计窗口的实测采集帧率（×10，定点避免浮点格式化），供 /api/status 使用 */
+static volatile uint32_t s_grab_fps_x10 = 0;
+
+/* ---------------- 显示解码任务（2026-11-30 采集/显示解耦） ----------------
+ * 实测：软件解码一帧 QVGA JPEG + 缩放 + 刷屏约 100~120ms。如果留在采集循环里，
+ * 采集（也就是录像 tap、网页推流）会被一起压到 8fps 左右 —— 这就是监控模式
+ * 录像只有 3~5fps 的根因。现在采集只把 JPEG 拷一份给本任务（~20KB memcpy），
+ * 解码/缩放/刷屏全部在另一个核上做，显示慢了只影响画面，不影响录像与推流。 */
+#define CAMVIEW_DISP_TASK_NAME "cam_disp"
+#define CAMVIEW_DISP_TASK_CORE 1
+#define CAMVIEW_DISP_BUF_MAX   (64 * 1024) /* QVGA JPEG 单帧上限（与录像池一致） */
+
+static TaskHandle_t s_disp_task = NULL;
+static SemaphoreHandle_t s_disp_lock = NULL; /* 保护 s_disp_buf（解码期间采集不得覆盖） */
+static SemaphoreHandle_t s_disp_sem = NULL;  /* 有帧待显示 */
+static SemaphoreHandle_t s_disp_done = NULL; /* 显示任务退出信号 */
+static volatile bool s_disp_running = false;
+static uint8_t *s_disp_buf = NULL;
+static size_t s_disp_len = 0;
+static int s_disp_w = 0;
+static int s_disp_h = 0;
+
 /* 帧订阅（M5 录像 / M6 网页流）：默认全空，零开销 */
 static portMUX_TYPE s_tap_mux = portMUX_INITIALIZER_UNLOCKED;
 static xiaozhi_camview_frame_cb_t s_tap_cb[XIAOZHI_CAMVIEW_TAP_SLOTS];
@@ -244,17 +266,45 @@ static void camview_task(void *arg)
     const int dst_h = s_h;
     const int fps = (s_fullscreen && XIAOZHI_CAMVIEW_FULL_FPS > 0) ? XIAOZHI_CAMVIEW_FULL_FPS
                      : (XIAOZHI_CAMVIEW_FPS > 0 ? XIAOZHI_CAMVIEW_FPS : 1);
-    const TickType_t idle_ticks = pdMS_TO_TICKS(1000 / fps);
+    /* 2026-11-30 采集/显示解耦：
+     * 原实现是"每抓一帧 → 解码 → 缩放 → 刷屏 → 固定 sleep 1/fps"，
+     * 解码+刷屏本身要 100~200ms，于是整条链路（含录像/推流的 tap）都被拖到 3~5fps。
+     * 现在采集按传感器节奏全速跑（tap 每帧都能拿到），显示只在距上次绘制超过
+     * paint_gap_us 时才解码刷新；解不开/拿不到 LVGL 锁就跳过这一帧画面。 */
+    const int64_t paint_gap_us = (fps > 0) ? (1000000 / fps) : 0;
+    int64_t last_paint_us = 0;
+    /* 采集限速：传感器真实输出 ~50fps，业务只要 24fps，按 XIAOZHI_CAM_FPS(30) 取帧。
+     * 超出的帧不进应用，由 cam_hal 在 fb 队列里直接丢弃（不占 CPU/PSRAM 拷贝）。 */
+    const int64_t grab_gap_us = (XIAOZHI_CAM_FPS > 0) ? (1000000 / XIAOZHI_CAM_FPS) : 0;
+    int64_t next_grab_us = 0;
     uint32_t fail_count = 0;
 
     /* 每 5 s 打一行统计：区分"帧没来(grab)"、"帧来了但解不开(dec)"、"解开了但没画(show)"，
-     * 出黑屏时看这一行就能定位卡在哪一环，不必再靠猜。 */
+     * 出黑屏时看这一行就能定位卡在哪一环，不必再靠猜。
+     * 采集帧率同时发布到 /api/status 的 cam_fps，方便上位机/网页直接读（不依赖日志级别）。 */
     int64_t stat_us = esp_timer_get_time();
-    uint32_t stat_grab = 0, stat_show = 0, stat_dec = 0;
+    uint32_t stat_frames = 0, stat_grab = 0, stat_show = 0, stat_dec = 0;
 
     ESP_LOGI(TAG, "preview task start: %dx%d @ %d fps%s", dst_w, dst_h, fps, s_fullscreen ? " (fullscreen)" : "");
 
     while (s_running) {
+        /* 到点才取帧：没到就等一小段，把采集速率压在 XIAOZHI_CAM_FPS */
+        if (grab_gap_us > 0) {
+            int64_t now_us = esp_timer_get_time();
+            if (next_grab_us == 0) {
+                next_grab_us = now_us;
+            }
+            if (now_us < next_grab_us) {
+                int64_t wait_ms = (next_grab_us - now_us + 999) / 1000;
+                vTaskDelay(pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 1));
+                continue;
+            }
+            next_grab_us += grab_gap_us;
+            if (next_grab_us <= now_us) {
+                next_grab_us = now_us + grab_gap_us;
+            }
+        }
+
         camera_fb_t *fb = xiaozhi_camera_grab();
         if (fb == NULL) {
             fail_count++;
@@ -267,6 +317,7 @@ static void camview_task(void *arg)
             continue;
         }
         fail_count = 0;
+        stat_frames++;
 
         /* M5/M6：把同一帧 JPEG 分发给订阅者（录像/网页流），不额外 grab 摄像头。
          * 没有订阅者时 camview_has_tap() 只是一次加锁查表，开销可忽略。 */
@@ -274,17 +325,99 @@ static void camview_task(void *arg)
             camview_dispatch_taps(fb->buf, fb->len, fb->width, fb->height);
         }
 
-        const uint16_t *src = NULL;
-        int src_w = 0;
-        int src_h = 0;
-        bool swap_bytes = false;
+        /* 到绘制时刻了吗：到点就把这一帧 JPEG 拷给显示任务（约 20KB memcpy），
+         * 解码/缩放/刷屏全在 cam_disp 任务里做，采集任务绝不等它。
+         * 上一帧还没被取走（信号量仍为 1）就跳过，避免堆积延迟。 */
+        int64_t now_us = esp_timer_get_time();
+        const bool paint_due = (paint_gap_us <= 0) || (now_us - last_paint_us >= paint_gap_us);
+        if (paint_due && s_visible && s_opened && fb->format == PIXFORMAT_JPEG &&
+            s_disp_sem != NULL && s_disp_buf != NULL && s_disp_lock != NULL &&
+            fb->len <= CAMVIEW_DISP_BUF_MAX && uxSemaphoreGetCount(s_disp_sem) == 0 &&
+            xSemaphoreTake(s_disp_lock, 0) == pdTRUE) {
+            /* 必须在锁内拷贝：显示任务正在解码时不能覆盖它的输入 */
+            memcpy(s_disp_buf, fb->buf, fb->len);
+            s_disp_len = fb->len;
+            s_disp_w = fb->width;
+            s_disp_h = fb->height;
+            last_paint_us = now_us;
+            xSemaphoreGive(s_disp_sem);
+            xSemaphoreGive(s_disp_lock);
+        }
 
-        if (fb->format == PIXFORMAT_JPEG) {
-            size_t need = (size_t)fb->width * fb->height * sizeof(uint16_t);
+        /* RGB565 直出（非监控模式的旧行为）：缩放本身就是 memcpy，留在采集任务即可 */
+        if (paint_due && s_visible && s_opened && s_pix != NULL && fb->format != PIXFORMAT_JPEG) {
+            camview_paint_arg_t paint = {
+                .src = (const uint16_t *)fb->buf,
+                .src_w = fb->width,
+                .src_h = fb->height,
+                .dst_w = dst_w,
+                .dst_h = dst_h,
+                .swap_bytes = XIAOZHI_CAMVIEW_SWAP_SRC_BYTES,
+            };
+            if (xiaozhi_lvgl_video_update(camview_paint, &paint, 0) == ESP_OK) {
+                stat_show++;
+            }
+        }
+
+        xiaozhi_camera_return(fb);
+
+        /* 5 s 一次统计：show 为 0 且 grab 一直涨 = 摄像头没出帧（cam_hal 层面）；
+         * grab 正常但 dec 在涨 = 解码失败；两者都正常但画面仍黑 = LVGL 侧问题。
+         * grab 计数 = 实际采集帧率（录像/推流 tap 的上限）。 */
+        int64_t stat_elapsed = esp_timer_get_time() - stat_us;
+        if (stat_elapsed >= 5000000) {
+            s_grab_fps_x10 = (uint32_t)((uint64_t)stat_frames * 10000000ULL / (uint64_t)stat_elapsed);
+            ESP_LOGI(TAG, "stat: grab=%u show=%u grab_fail=%u dec_fail=%u", (unsigned)stat_frames,
+                     (unsigned)stat_show, (unsigned)stat_grab, (unsigned)stat_dec);
+            stat_us = esp_timer_get_time();
+            stat_frames = 0;
+            stat_show = 0;
+            stat_grab = 0;
+            stat_dec = 0;
+        }
+
+        /* 不再固定 sleep 到 1/fps：grab 通常能立刻拿到已缓存的帧（fb_count=3），
+         * 只 yield 会把这个任务变成忙等，CPU0 的 IDLE 被饿死 → task_wdt 报
+         * "IDLE0 ... CPU 0: cam_preview"。这里让出 1 个 tick（1ms）：
+         * 对 25~30fps 的采集没有任何影响，但 idle 能拿到时间片。 */
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+
+    ESP_LOGI(TAG, "preview task stop");
+    s_task = NULL;
+    if (s_task_done != NULL) {
+        xSemaphoreGive(s_task_done);
+    }
+    vTaskDelete(NULL);
+}
+
+/* 显示任务：等采集任务递来的 JPEG → 解码 → 缩放/水印 → 交给 LVGL 标脏重绘。
+ * 单独成一个任务的原因：一帧 QVGA JPEG 软件解码要 100ms 量级，
+ * 放在采集循环里会把录像/推流一起拖到 8fps（2026-11-30 实测）。 */
+static void camview_disp_task(void *arg)
+{
+    (void)arg;
+    const int dst_w = s_w;
+    const int dst_h = s_h;
+
+    while (s_disp_running) {
+        if (xSemaphoreTake(s_disp_sem, pdMS_TO_TICKS(200)) != pdTRUE) {
+            continue;
+        }
+        if (!s_disp_running) {
+            break;
+        }
+        /* 解码期间持有 s_disp_lock：采集任务只在锁空闲时才覆盖输入缓冲，
+         * 否则会把正在解码的 JPEG 改掉（实测表现为 esp_jpeg_decode 报错 2/6）。 */
+        if (xSemaphoreTake(s_disp_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+            continue;
+        }
+        if (s_visible && s_opened && s_pix != NULL && s_disp_len != 0) {
+            size_t need = (size_t)s_disp_w * (size_t)s_disp_h * sizeof(uint16_t);
             if (camview_ensure_dec_buf(need) == ESP_OK) {
                 esp_jpeg_image_cfg_t cfg = {
-                    .indata = fb->buf,
-                    .indata_size = fb->len,
+                    .indata = s_disp_buf,
+                    .indata_size = s_disp_len,
                     .outbuf = (uint8_t *)s_dec,
                     .outbuf_size = s_dec_bytes,
                     .out_format = JPEG_IMAGE_FORMAT_RGB565,
@@ -297,66 +430,84 @@ static void camview_task(void *arg)
                     .flags = {.swap_color_bytes = XIAOZHI_CAMVIEW_JPEG_SWAP_BYTES},
                 };
                 esp_jpeg_image_output_t out = {0};
-                esp_err_t err = esp_jpeg_decode(&cfg, &out);
-                if (err == ESP_OK) {
-                    src = s_dec;
-                    src_w = out.width;
-                    src_h = out.height;
-                    swap_bytes = false; /* 解码已转成本机小端 */
+                if (esp_jpeg_decode(&cfg, &out) == ESP_OK) {
+                    camview_paint_arg_t paint = {
+                        .src = s_dec,
+                        .src_w = out.width,
+                        .src_h = out.height,
+                        .dst_w = dst_w,
+                        .dst_h = dst_h,
+                        .swap_bytes = false,
+                    };
+                    /* 拿不到 LVGL 锁就直接放弃这一帧画面，绝不阻塞 */
+                    (void)xiaozhi_lvgl_video_update(camview_paint, &paint, 0);
                 } else {
-                    stat_dec++;
-                    ESP_LOGW(TAG, "jpeg decode failed: %s", esp_err_to_name(err));
+                    ESP_LOGW(TAG, "disp: jpeg decode failed");
                 }
             }
-        } else {
-            src = (const uint16_t *)fb->buf;
-            src_w = fb->width;
-            src_h = fb->height;
-            swap_bytes = XIAOZHI_CAMVIEW_SWAP_SRC_BYTES;
         }
-
-        if (src != NULL && s_visible && s_opened && s_pix != NULL) {
-            camview_paint_arg_t paint = {
-                .src = src,
-                .src_w = src_w,
-                .src_h = src_h,
-                .dst_w = dst_w,
-                .dst_h = dst_h,
-                .swap_bytes = swap_bytes,
-            };
-            /* 像素写入 + 标脏重绘都在 xiaozhi_lvgl 的端口锁内完成；
-             * 50 ms 拿不到锁（flush 正忙）就丢这一帧，绝不阻塞采集 */
-            if (xiaozhi_lvgl_video_update(camview_paint, &paint, 50) == ESP_OK) {
-                stat_show++;
-            }
-        }
-
-        xiaozhi_camera_return(fb);
-
-        /* 5 s 一次统计：show 为 0 且 grab 一直涨 = 摄像头没出帧（cam_hal 层面）；
-         * grab 正常但 dec 在涨 = 解码失败；两者都正常但画面仍黑 = LVGL 侧问题。 */
-        if ((esp_timer_get_time() - stat_us) >= 5000000) {
-            ESP_LOGI(TAG, "stat: shown=%u grab_fail=%u dec_fail=%u", (unsigned)stat_show, (unsigned)stat_grab,
-                     (unsigned)stat_dec);
-            stat_us = esp_timer_get_time();
-            stat_show = 0;
-            stat_grab = 0;
-            stat_dec = 0;
-        }
-
-        if (idle_ticks > 0) {
-            vTaskDelay(idle_ticks);
-        } else {
-            taskYIELD();
-        }
+        xSemaphoreGive(s_disp_lock);
     }
 
-    ESP_LOGI(TAG, "preview task stop");
-    s_task = NULL;
-    if (s_task_done != NULL) {
-        xSemaphoreGive(s_task_done);
+    ESP_LOGI(TAG, "disp task stop");
+    s_disp_task = NULL;
+    if (s_disp_done != NULL) {
+        xSemaphoreGive(s_disp_done);
     }
     vTaskDelete(NULL);
+}
+
+/* 启动显示任务（幂等）：分配帧副本缓冲 + 信号量 + 建任务 */
+static esp_err_t camview_disp_start(void)
+{
+    if (s_disp_sem == NULL) {
+        s_disp_sem = xSemaphoreCreateBinary();
+    }
+    if (s_disp_lock == NULL) {
+        s_disp_lock = xSemaphoreCreateMutex();
+    }
+    if (s_disp_done == NULL) {
+        s_disp_done = xSemaphoreCreateBinary();
+    }
+    if (s_disp_buf == NULL) {
+        s_disp_buf = (uint8_t *)heap_caps_malloc(CAMVIEW_DISP_BUF_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_disp_buf == NULL) {
+            s_disp_buf = (uint8_t *)heap_caps_malloc(CAMVIEW_DISP_BUF_MAX, MALLOC_CAP_8BIT);
+        }
+    }
+    if (s_disp_sem == NULL || s_disp_done == NULL || s_disp_lock == NULL || s_disp_buf == NULL) {
+        ESP_LOGE(TAG, "disp: alloc failed");
+        return ESP_ERR_NO_MEM;
+    }
+    if (s_disp_task != NULL) {
+        return ESP_OK;
+    }
+    /* 清掉可能残留的信号 */
+    while (xSemaphoreTake(s_disp_sem, 0) == pdTRUE) {
+    }
+    (void)xSemaphoreTake(s_disp_done, 0);
+    s_disp_running = true;
+    if (xiaozhi_task_create(camview_disp_task, CAMVIEW_DISP_TASK_NAME, XIAOZHI_STACK_8K, NULL,
+                            XIAOZHI_PRIO_LOW, NULL, CAMVIEW_DISP_TASK_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "disp: create task failed");
+        s_disp_running = false;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+/* 停显示任务（close 时调用；最多等 2 s） */
+static void camview_disp_stop(void)
+{
+    if (s_disp_task == NULL) {
+        s_disp_running = false;
+        return;
+    }
+    s_disp_running = false;
+    xSemaphoreGive(s_disp_sem); /* 唤醒可能在等帧的任务 */
+    if (s_disp_done != NULL && xSemaphoreTake(s_disp_done, pdMS_TO_TICKS(CAMVIEW_STOP_WAIT_MS)) != pdTRUE) {
+        ESP_LOGW(TAG, "disp: stop timeout");
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -470,6 +621,9 @@ esp_err_t xiaozhi_camview_open(bool fullscreen)
                 }
                 ESP_LOGW(TAG, "reopen: preview task was missing, recreated");
             }
+            if (s_disp_task == NULL) {
+                (void)camview_disp_start();
+            }
             return ESP_OK;
         }
         /* 尺寸/形态变化：整体重建，避免图像对象继续引用旧缓冲 */
@@ -519,6 +673,11 @@ esp_err_t xiaozhi_camview_open(bool fullscreen)
             return ESP_ERR_NO_MEM;
         }
     }
+    /* 显示解码任务：必须在 s_w/s_h 赋值之后建（任务启动时快照目标尺寸） */
+    esp_err_t derr = camview_disp_start();
+    if (derr != ESP_OK) {
+        ESP_LOGW(TAG, "display task unavailable: %s", esp_err_to_name(derr));
+    }
 
     ESP_LOGI(TAG, "view open: %dx%d (%s), psram free: %u KB", w, h, fullscreen ? "fullscreen" : "overlay",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
@@ -535,6 +694,9 @@ esp_err_t xiaozhi_camview_close(void)
 
     s_visible = false;
     s_running = false;
+
+    /* 0. 先停显示解码任务：它正在解码/写 s_pix，不能和后面的缓冲释放抢 */
+    camview_disp_stop();
 
     /* 1. 先等预览任务退出（它可能正持有一帧或正在写像素缓冲），再动视图与缓冲 */
     if (s_task != NULL && s_task_done != NULL) {
@@ -591,6 +753,11 @@ void xiaozhi_camview_stop(void)
     (void)xiaozhi_camview_close();
 }
 
+uint32_t xiaozhi_camview_grab_fps_x10(void)
+{
+    return s_grab_fps_x10;
+}
+
 esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb, void *ctx)
 {
     if (slot < 0 || slot >= XIAOZHI_CAMVIEW_TAP_SLOTS) {
@@ -640,6 +807,10 @@ esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb,
     (void)cb;
     (void)ctx;
     return ESP_ERR_NOT_SUPPORTED;
+}
+uint32_t xiaozhi_camview_grab_fps_x10(void)
+{
+    return 0;
 }
 
 #endif

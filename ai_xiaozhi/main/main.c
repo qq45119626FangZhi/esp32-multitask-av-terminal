@@ -20,6 +20,7 @@
 #include "xiaozhi_time.h"
 #include "xiaozhi_recorder.h"
 #include "xiaozhi_http.h"
+#include "xiaozhi_net.h"
 #include "xiaozhi_ota.h"
 
 void adc_button_cb(void *arg, void *usr_data);
@@ -89,7 +90,7 @@ void app_main(void)
     // SD卡存储初始化（M1）：上电挂载 + 容量/写速日志 + 拔卡自动重挂载
     // XIAOZHI_SD_ENABLE=0 时为空实现，不影响既有语音链路
     xiaozhi_sdcard_init();
-    // OTA 升级（M7）：打印运行槽/版本/目标槽，创建 /sdcard/OTA 目录。
+    // OTA 升级（M7）：打印运行槽/版本/目标槽，创建 /sdcard/xiaozhi/ota 目录。
     // 必须在 xiaozhi_sdcard_init() 之后、xiaozhi_http_init() 之前（HTTP 路由要用到本模块）
     xiaozhi_ota_init();
     // 首页右下角显示固件版本（V1.0），版本号唯一来源是 CMakeLists 的 project(... VERSION ...)
@@ -114,8 +115,8 @@ void app_main(void)
     // 摄像头预览视图：默认只注册监控模式钩子（不建画面、不启用摄像头）；
     // 切到监控模式 = 启动摄像头 + 全屏预览，切走 = 关闭画面 + 释放摄像头
     xiaozhi_camview_init();
-    // 状态灯（WS2812 ×2，DIN=GPIO46）：监控模式摄像头画面打开后点亮 LED2 绿色，
-    // 切到语音/门铃模式（画面关闭）自动熄灭；XIAOZHI_LED_ENABLE=0 时为空实现
+    // 状态灯（WS2812 ×2，DIN=GPIO46）：LED2 由门铃事件录像驱动（录音开始点亮、
+    // 20 s 结束熄灭、切模式立刻熄灭）；监控模式不点灯。XIAOZHI_LED_ENABLE=0 时为空实现
     xiaozhi_led_init();
     // 门铃业务初始化（注册门铃模式钩子：响铃/屏显/事件日志/录像钩子）
     xiaozhi_doorbell_init();
@@ -137,6 +138,9 @@ void app_main(void)
     //   浏览/下载 SD 卡文件、看 MJPEG 实时预览（预览只在监控模式可用）
     // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
     xiaozhi_http_init();
+    // 上位机高速 TCP 通道（默认 8080）：纯二进制收发，给 PC 上位机做批量上传/下载。
+    // 与 HTTP 独立端口、独立任务，失败不影响网页与语音。
+    xiaozhi_net_init();
 
     /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
     xiaozhi_task_create(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", XIAOZHI_STACK_16K, NULL,

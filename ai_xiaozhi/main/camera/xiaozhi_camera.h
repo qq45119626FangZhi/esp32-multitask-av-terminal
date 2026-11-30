@@ -6,6 +6,8 @@
 #include "esp_err.h"
 #include "esp_camera.h"
 
+#include "xiaozhi_sdcard.h" /* 目录宏统一在 xiaozhi_sdcard.h */
+
 /* ==========================================================================
  * OV2640 摄像头（M2）
  *   1. DVP 12 脚初始化（引脚见 xiaozhi_camera_pins.h，SCCB 复用音频的 I2C 总线）
@@ -13,8 +15,8 @@
  *      - JPEG 为默认格式：抓拍直接写文件，预览由 esp_jpeg 解码缩放
  *      - RGB565 更省 CPU，但无法直接落盘 JPEG
  *   3. xiaozhi_camera_snapshot() 把一帧 JPEG 写到 SD：
- *        /sdcard/DCIM/<YYYY-MM-DD>/SNAP_YYYYMMDD_HHMMSS.jpg （已授时）
- *        /sdcard/DCIM/BOOT/SNAP_BOOT_<开机秒>_<序号>.jpg    （未授时，绝不写 1970）
+ *        /sdcard/xiaozhi/door/<YYYY-MM-DD>/SNAP_YYYYMMDD_HHMMSS.jpg （已授时）
+ *        /sdcard/xiaozhi/door/BOOT/SNAP_BOOT_<开机秒>_<序号>.jpg    （未授时，绝不写 1970）
  *   4. 全部实现由 XIAOZHI_CAM_ENABLE 开关控制，=0 时退化为空实现
  *
  * 依赖与顺序（重要）：
@@ -61,6 +63,11 @@
  *   3 个槽让"采集中 / 排队中 / 应用处理中"同时存在，不会互相卡死。 */
 #define XIAOZHI_CAM_FB_COUNT         3
 
+/* 摄像头输出（应用侧取帧）帧率上限：传感器 QVGA/JPEG 实测能到 ~48~50fps，
+ * 但业务最高只要 24fps（录像），50fps 只会白白消耗 PSRAM 带宽与 CPU，
+ * 因此按 30fps 取帧，多余的帧由 cam_hal 在帧缓冲环里自然丢弃。0 = 不限速 */
+#define XIAOZHI_CAM_FPS              30
+
 /* 相机 DMA 缓冲放在哪里（决定性开关，内部 SRAM 紧张时直接决定能否初始化成功）：
  *   0 = 自动（推荐）：先看内部 RAM 是否够（16KB 连续 DMA 缓冲 + 4KB cam_task 栈），
  *       够则走内部 DMA（官方默认行为，画质/带宽最好），不够则自动改用 PSRAM DMA；
@@ -92,8 +99,9 @@
 /* 上电抓拍张数（M2 验收项：上电抓 3 张 QVGA JPEG 到 SD） */
 #define XIAOZHI_CAM_BOOT_SNAPSHOTS   3
 
-/* 抓拍根目录（DCIM 由 xiaozhi_sdcard_init() 创建） */
-#define XIAOZHI_CAM_SNAPSHOT_DIR     "/sdcard/DCIM"
+/* 抓拍根目录（xiaozhi/door 由 xiaozhi_sdcard_init() 创建）
+ * 抓拍只发生在门铃事件里，与事件录像同目录：/sdcard/xiaozhi/door/<日期>/SNAP_*.jpg */
+#define XIAOZHI_CAM_SNAPSHOT_DIR     XIAOZHI_SD_DOOR_DIR
 
 /* ---------------- 对外 API ---------------- */
 

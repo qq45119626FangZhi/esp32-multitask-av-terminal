@@ -8,6 +8,9 @@
 
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
+#include "esp_image_format.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 
 /* 默认显示界面 */
 void xiaozhi_lvgl_show_init(void);
@@ -21,10 +24,9 @@ extern esp_lcd_panel_handle_t panel_handle;
 extern esp_lcd_panel_io_handle_t io_handle;
 
 extern const lv_font_t font_puhui_14_1;
-extern const lv_font_t font_puhui_16_4;
-extern const lv_font_t font_puhui_20_4;
-/* LVGL 内置字体（sdkconfig 中启用）：montserrat_14 含 LV_SYMBOL_WIFI 图标，
- * montserrat_12 用作时间标签的“小字号”（只有数字/符号，无需中文字形） */
+/* LVGL 内置字体（sdkconfig 中启用）：
+ *   montserrat_14 —— 标题栏 LV_SYMBOL_WIFI 图标；
+ *   montserrat_12 —— 底部推流地址条（纯 ASCII，"URL: <地址>"，比正文小一号）。 */
 extern const lv_font_t lv_font_montserrat_14;
 extern const lv_font_t lv_font_montserrat_12;
 
@@ -70,7 +72,7 @@ static bool s_ota_visible = false;
 
 /* 设备详情页（4 行：版本 / Flash / PSRAM / SD） */
 static lv_obj_t *s_detail_panel = NULL;
-static lv_obj_t *s_detail_val[4] = {NULL, NULL, NULL, NULL};
+static lv_obj_t *s_detail_val[5] = {NULL, NULL, NULL, NULL, NULL}; /* 行数见 XIAOZHI_LVGL_DETAIL_ROWS */
 static bool s_detail_open = false;
 static char s_fw_version[16] = "V--"; /* 由 xiaozhi_lvgl_set_version() 写入 */
 
@@ -469,7 +471,7 @@ void xiaozhi_lvgl_show_init(void)
     // 设置字体
     lv_obj_set_style_text_font(title_label, &font_puhui_14_1, 0);
     // 设置label的文本（默认进入语音模式，标题与 appmode 的语音模式标题一致）
-    lv_label_set_text(title_label, "AI小智｜语音");
+    lv_label_set_text(title_label, "AI监控｜语音");
     // 标题靠左，时间/WiFi 标识靠右，共用 320x30 的标题条，互不遮挡
     lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 6, 0);
 
@@ -485,8 +487,9 @@ void xiaozhi_lvgl_show_init(void)
 
     // ! 标题栏右侧的北京时间（由 xiaozhi_time 每秒刷新，未授时显示 "--"）
     datetime_label = lv_label_create(title_container);
-    // 时间用更小的 12px 字体（纯数字/符号，不需要中文字形），给标题留出空间
-    lv_obj_set_style_text_font(datetime_label, &lv_font_montserrat_12, 0);
+    /* 与全站统一用 14px puhui：省掉整支 12px 字库（约 12.7KB），
+     * 19 个字符 × 14px 仍能放进 320px 标题条，不会撞到左侧标题 */
+    lv_obj_set_style_text_font(datetime_label, &font_puhui_14_1, 0);
     lv_label_set_text(datetime_label, "--");
     // 排在 WiFi 图标左侧，两者之间留 XIAOZHI_LVGL_TITLE_PAD 的间隔
     lv_obj_align(datetime_label, LV_ALIGN_RIGHT_MID,
@@ -515,7 +518,7 @@ void xiaozhi_lvgl_show_init(void)
     lv_obj_set_style_text_align(text_label, LV_TEXT_ALIGN_CENTER, 0);
     // 设置字体
     lv_obj_set_style_text_font(text_label, &font_puhui_14_1, 0);
-    lv_label_set_text(text_label, "你好，我是小智");
+    lv_label_set_text(text_label, XIAOZHI_LVGL_WELCOME_TEXT);
     // 设置相对对齐方式
     lv_obj_align_to(text_label, emoji_label, LV_ALIGN_OUT_BOTTOM_MID, 0, 30);
 
@@ -526,10 +529,10 @@ void xiaozhi_lvgl_show_init(void)
 
 /* -------------------------------------------------------------------------- */
 /* 设备详情页（SW2 双击打开/关闭，模态，永远最上层）                             */
-/*   4 行：版本 / Flash / PSRAM / SD；内容每次打开时重新采集。                    */
+/*   5 行：版本 / Flash(整片) / 当前OTA区(槽大小+空闲) / PSRAM / SD；每次打开重新采集 */
 /* -------------------------------------------------------------------------- */
 #define XIAOZHI_LVGL_DETAIL_W         280
-#define XIAOZHI_LVGL_DETAIL_H         150
+#define XIAOZHI_LVGL_DETAIL_H         174
 #define XIAOZHI_LVGL_DETAIL_BG        0x181818
 #define XIAOZHI_LVGL_DETAIL_BORDER    0x4A4A4A
 #define XIAOZHI_LVGL_DETAIL_FG        0xFFFFFF
@@ -537,9 +540,10 @@ void xiaozhi_lvgl_show_init(void)
 #define XIAOZHI_LVGL_DETAIL_PAD       10
 #define XIAOZHI_LVGL_DETAIL_ROW_Y0    26
 #define XIAOZHI_LVGL_DETAIL_ROW_H     24
-#define XIAOZHI_LVGL_DETAIL_LABEL_W   56
+#define XIAOZHI_LVGL_DETAIL_LABEL_W   84
+#define XIAOZHI_LVGL_DETAIL_ROWS      5
 
-static const char *const s_detail_name[4] = {"版本", "Flash", "PSRAM", "SD"};
+static const char *const s_detail_name[XIAOZHI_LVGL_DETAIL_ROWS] = {"版本", "Flash", "当前OTA区", "PSRAM", "SD"};
 
 /* 字节数 → "x.x MB" / "x.x GB"（整数 tenths 计算，避免浮点 printf 触发
  * -Wformat-truncation 告警——本项目按错误处理） */
@@ -547,14 +551,14 @@ static void xiaozhi_lvgl_detail_fmt_size(uint64_t bytes, char *buf, size_t len)
 {
     const uint64_t mb = 1024ULL * 1024ULL;
     const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
+    /* CONFIG_NEWLIB_NANO_FORMAT=y 不支持 %llu：会原样输出 "lu"。
+     * 转成 32 位 tenths（GB 级也只有几万，不会溢出）。 */
     if (bytes >= gb) {
-        uint64_t tenth = (bytes * 10ULL + gb / 2ULL) / gb;
-        snprintf(buf, len, "%llu.%llu GB",
-                 (unsigned long long)(tenth / 10ULL), (unsigned long long)(tenth % 10ULL));
+        unsigned t = (unsigned)((bytes * 10ULL + gb / 2ULL) / gb);
+        snprintf(buf, len, "%u.%u GB", t / 10U, t % 10U);
     } else {
-        uint64_t tenth = (bytes * 10ULL + mb / 2ULL) / mb;
-        snprintf(buf, len, "%llu.%llu MB",
-                 (unsigned long long)(tenth / 10ULL), (unsigned long long)(tenth % 10ULL));
+        unsigned t = (unsigned)((bytes * 10ULL + mb / 2ULL) / mb);
+        snprintf(buf, len, "%u.%u MB", t / 10U, t % 10U);
     }
 }
 
@@ -619,8 +623,8 @@ static void xiaozhi_lvgl_detail_create(void)
     lv_label_set_text(hint, "SW2双击关闭");
     lv_obj_align(hint, LV_ALIGN_TOP_RIGHT, 0, 0);
 
-    /* 4 行：左侧字段名、右侧数值（数值右对齐，宽度固定不换行） */
-    for (int i = 0; i < 4; i++) {
+    /* 5 行：左侧字段名、右侧数值（数值右对齐，宽度固定不换行） */
+    for (int i = 0; i < XIAOZHI_LVGL_DETAIL_ROWS; i++) {
         lv_obj_t *name = lv_label_create(s_detail_panel);
         lv_obj_set_style_text_font(name, &font_puhui_14_1, 0);
         lv_obj_set_style_text_color(name, lv_color_hex(XIAOZHI_LVGL_DETAIL_SUB), 0);
@@ -644,7 +648,38 @@ static void xiaozhi_lvgl_detail_create(void)
     lv_obj_set_hidden(s_detail_panel, true);
 }
 
-/* 采集并刷新 4 行数值（调用前须已持 LVGL 锁） */
+/* 当前运行槽（ota_0/ota_1）的分区大小与空闲余量：
+ *   镜像长度 = 镜像头 + 各段（段头 + 段数据）累加，只读头信息，几次小读即可，
+ *   不需要 esp_image_verify 那样读整包，放在 UI 线程里也不会卡。 */
+static bool xiaozhi_lvgl_app_slot_usage(uint64_t *out_total, uint64_t *out_free)
+{
+    const esp_partition_t *part = esp_ota_get_running_partition();
+    if (part == NULL || out_total == NULL || out_free == NULL) {
+        return false;
+    }
+    esp_image_header_t hdr;
+    if (esp_partition_read(part, 0, &hdr, sizeof(hdr)) != ESP_OK || hdr.magic != ESP_IMAGE_HEADER_MAGIC) {
+        return false;
+    }
+    uint32_t offset = sizeof(hdr);
+    uint64_t image_len = 0;
+    for (int i = 0; i < (int)hdr.segment_count && i < 16; i++) {
+        esp_image_segment_header_t seg;
+        if (esp_partition_read(part, offset, &seg, sizeof(seg)) != ESP_OK) {
+            return false;
+        }
+        image_len = (uint64_t)offset + sizeof(seg) + seg.data_len;
+        offset = (uint32_t)image_len;
+    }
+    if (image_len == 0 || image_len > part->size) {
+        return false;
+    }
+    *out_total = part->size;
+    *out_free = (uint64_t)part->size - image_len;
+    return true;
+}
+
+/* 采集并刷新 5 行数值（调用前须已持 LVGL 锁） */
 static void xiaozhi_lvgl_detail_refresh(void)
 {
     char buf[96];
@@ -654,44 +689,61 @@ static void xiaozhi_lvgl_detail_refresh(void)
         lv_label_set_text(s_detail_val[0], s_fw_version);
     }
 
-    /* 2) Flash 总容量 */
+    /* 2) Flash：整片容量（8.0 MB，含 bootloader/分区表/两个 OTA 槽与 data 分区） */
     if (s_detail_val[1] != NULL) {
         uint32_t flash_size = 0;
         if (esp_flash_get_size(NULL, &flash_size) != ESP_OK || flash_size == 0U) {
             lv_label_set_text(s_detail_val[1], "未知");
         } else {
-            xiaozhi_lvgl_detail_fmt_size(flash_size, buf, sizeof(buf));
+            xiaozhi_lvgl_detail_fmt_size((uint64_t)flash_size, buf, sizeof(buf));
             lv_label_set_text(s_detail_val[1], buf);
         }
     }
 
-    /* 3) PSRAM：总容量 / 当前空闲 */
+    /* 3) 当前 OTA 区：槽大小 / 空闲余量（槽大小 - 固件实际镜像长度）。
+     *    只读镜像头与各段头（几次几字节的小读），不读整包，UI 线程不会卡 */
     if (s_detail_val[2] != NULL) {
+        uint64_t part_size = 0;
+        uint64_t part_free = 0;
+        if (!xiaozhi_lvgl_app_slot_usage(&part_size, &part_free)) {
+            lv_label_set_text(s_detail_val[2], "未知");
+        } else {
+            char t[24];
+            char f[24];
+            xiaozhi_lvgl_detail_fmt_size(part_size, t, sizeof(t));
+            xiaozhi_lvgl_detail_fmt_size(part_free, f, sizeof(f));
+            xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
+            lv_label_set_text(s_detail_val[2], buf);
+        }
+    }
+
+    /* 4) PSRAM：总容量 / 当前空闲 */
+    if (s_detail_val[3] != NULL) {
         size_t ps_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
         size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
         if (ps_total == 0U) {
-            lv_label_set_text(s_detail_val[2], "无");
+            lv_label_set_text(s_detail_val[3], "无");
         } else {
             char t[24];
             char f[24];
             xiaozhi_lvgl_detail_fmt_size((uint64_t)ps_total, t, sizeof(t));
             xiaozhi_lvgl_detail_fmt_size((uint64_t)ps_free, f, sizeof(f));
             xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
-            lv_label_set_text(s_detail_val[2], buf);
+            lv_label_set_text(s_detail_val[3], buf);
         }
     }
 
-    /* 4) SD 卡：容量 / 空闲（用缓存值，避免在 UI 线程里阻塞 FATFS） */
-    if (s_detail_val[3] != NULL) {
+    /* 5) SD 卡：容量 / 空闲（用缓存值，避免在 UI 线程里阻塞 FATFS） */
+    if (s_detail_val[4] != NULL) {
         if (!xiaozhi_sdcard_cache_ready()) {
-            lv_label_set_text(s_detail_val[3], "未挂载");
+            lv_label_set_text(s_detail_val[4], "未挂载");
         } else {
             char t[24];
             char f[24];
             xiaozhi_lvgl_detail_fmt_size(xiaozhi_sdcard_total_bytes_cached(), t, sizeof(t));
             xiaozhi_lvgl_detail_fmt_size(xiaozhi_sdcard_free_bytes_cached(), f, sizeof(f));
             xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
-            lv_label_set_text(s_detail_val[3], buf);
+            lv_label_set_text(s_detail_val[4], buf);
         }
     }
 }
@@ -878,8 +930,9 @@ static void xiaozhi_lvgl_url_create(void)
     lv_obj_align(s_url_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
 
     s_url_label = lv_label_create(s_url_bar);
-    /* puhui_14_1 同时含 ASCII 与中文字形，地址与提示文案都能显示 */
-    lv_obj_set_style_text_font(s_url_label, &font_puhui_14_1, 0);
+    /* 地址条用 12px 小字（纯 ASCII，见 xiaozhi_lvgl_url_refresh_text）：
+     * 比正文 14px 小一号，20px 高的条里不显拥挤，长地址更多字符可见 */
+    lv_obj_set_style_text_font(s_url_label, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(s_url_label, lv_color_hex(XIAOZHI_LVGL_URL_BAR_FG), 0);
     lv_obj_set_width(s_url_label, LCD_H_RES - 12);
     /* 左对齐：地址从左往右铺，长 URL 也不会溢出屏幕 */
@@ -899,9 +952,10 @@ static void xiaozhi_lvgl_url_refresh_text(void)
         return;
     }
     const char *url = xiaozhi_http_url();
-    /* 手工拼接（url 长度编译期未知，避免 -Wformat-truncation 报错） */
-    static const char prefix[] = "上位机连接：";
-    const char *tail = (url != NULL && url[0] != '\0') ? url : "等待 WiFi 获取 IP";
+    /* 手工拼接（url 长度编译期未知，避免 -Wformat-truncation 报错）；
+     * 前缀用短 ASCII "URL: "，把宽度留给地址本身（320px 一行） */
+    static const char prefix[] = "URL: ";
+    const char *tail = (url != NULL && url[0] != '\0') ? url : "waiting for WiFi IP";
     char text[96];
     size_t n = sizeof(prefix) - 1;
     memcpy(text, prefix, n);

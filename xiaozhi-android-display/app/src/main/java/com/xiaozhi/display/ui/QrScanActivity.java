@@ -53,8 +53,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 二维码扫描页：Camera2 预览 + ZXing 解码。
- * 只用于扫描下位机屏幕上显示的配网二维码，扫到即返回文本。
+ * 二维码扫描页：Camera2 预览（TextureView）+ ZXing 解码。
+ *
+ * 预览变换采用 Camera2 官方示例的写法（setRectToRect + 等比 postScale），
+ * 只额外叠加一个旋转角，保证画面等比、不变形。
  */
 public class QrScanActivity extends AppCompatActivity {
 
@@ -64,6 +66,11 @@ public class QrScanActivity extends AppCompatActivity {
     private static final int REQ_CAMERA = 3001;
     /** 两帧之间至少间隔这么久，避免占满 CPU */
     private static final long DECODE_INTERVAL_MS = 120L;
+    /**
+     * 预览额外校正角度：实际画面比标准方向多转了 90°，这里回退 -90°。
+     * 换设备后角度不对，只改这一个值即可（0 / -90 / 90 / 180）。
+     */
+    private static final int PREVIEW_ROTATION_OFFSET = -90;
 
     private ActivityQrScanBinding binding;
 
@@ -73,6 +80,7 @@ public class QrScanActivity extends AppCompatActivity {
     private final AtomicBoolean decoding = new AtomicBoolean(false);
 
     private CameraDevice cameraDevice;
+    private boolean cameraOpening;
     private CameraCaptureSession captureSession;
     private ImageReader imageReader;
     private CaptureRequest.Builder previewRequest;
@@ -126,7 +134,7 @@ public class QrScanActivity extends AppCompatActivity {
 
                 @Override
                 public void onSurfaceTextureSizeChanged(@NonNull SurfaceTexture surface, int width, int height) {
-                    // 忽略：预览尺寸固定
+                    applyPreviewTransform();
                 }
 
                 @Override
@@ -153,6 +161,12 @@ public class QrScanActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        startPreviewIfReady();
+    }
+
+    @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -167,8 +181,12 @@ public class QrScanActivity extends AppCompatActivity {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 相机
+    // ------------------------------------------------------------------
+
     private void openCamera() {
-        if (cameraDevice != null) {
+        if (cameraDevice != null || cameraOpening) {
             return;
         }
         CameraManager manager = (CameraManager) getSystemService(CAMERA_SERVICE);
@@ -187,6 +205,7 @@ public class QrScanActivity extends AppCompatActivity {
             CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
             Integer orientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = orientation == null ? 90 : orientation;
+
             StreamConfigurationMap map =
                     characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             captureSize = chooseSize(map == null ? null
@@ -196,13 +215,18 @@ public class QrScanActivity extends AppCompatActivity {
                 finish();
                 return;
             }
-            binding.preview.getSurfaceTexture().setDefaultBufferSize(
-                    captureSize.getWidth(), captureSize.getHeight());
+            SurfaceTexture texture = binding.preview.getSurfaceTexture();
+            if (texture != null) {
+                texture.setDefaultBufferSize(captureSize.getWidth(), captureSize.getHeight());
+            }
+            cameraOpening = true;
             manager.openCamera(cameraId, deviceCallback, bgHandler);
         } catch (SecurityException e) {
+            cameraOpening = false;
             Toast.makeText(this, R.string.qr_camera_denied, Toast.LENGTH_SHORT).show();
             finish();
         } catch (CameraAccessException | IllegalArgumentException e) {
+            cameraOpening = false;
             Log.w(TAG, "openCamera failed", e);
             Toast.makeText(this, R.string.qr_camera_unavailable, Toast.LENGTH_SHORT).show();
             finish();
@@ -224,7 +248,7 @@ public class QrScanActivity extends AppCompatActivity {
         return fallback;
     }
 
-    /** 选 1280x720 附近、面积不超过它的最大尺寸，兼顾识别率与解码耗时 */
+    /** 选 1280x720 附近、面积不超过它的最大尺寸，兼顾清晰度与解码耗时 */
     private Size chooseSize(Size[] sizes) {
         if (sizes == null || sizes.length == 0) {
             return null;
@@ -245,12 +269,14 @@ public class QrScanActivity extends AppCompatActivity {
     private final CameraDevice.StateCallback deviceCallback = new CameraDevice.StateCallback() {
         @Override
         public void onOpened(@NonNull CameraDevice camera) {
+            cameraOpening = false;
             cameraDevice = camera;
             createSession();
         }
 
         @Override
         public void onDisconnected(@NonNull CameraDevice camera) {
+            cameraOpening = false;
             camera.close();
             cameraDevice = null;
         }
@@ -258,6 +284,7 @@ public class QrScanActivity extends AppCompatActivity {
         @Override
         public void onError(@NonNull CameraDevice camera, int error) {
             Log.w(TAG, "camera error " + error);
+            cameraOpening = false;
             camera.close();
             cameraDevice = null;
             runOnUiThread(() -> {
@@ -275,11 +302,10 @@ public class QrScanActivity extends AppCompatActivity {
             imageReader.setOnImageAvailableListener(this::onImageAvailable, bgHandler);
 
             SurfaceTexture texture = binding.preview.getSurfaceTexture();
-            if (texture == null) {
+            if (texture == null || cameraDevice == null) {
                 return;
             }
             texture.setDefaultBufferSize(captureSize.getWidth(), captureSize.getHeight());
-            applyPreviewTransform();
             Surface previewSurface = new Surface(texture);
             List<Surface> surfaces = new ArrayList<>();
             surfaces.add(previewSurface);
@@ -303,6 +329,8 @@ public class QrScanActivity extends AppCompatActivity {
                     } catch (CameraAccessException | IllegalStateException e) {
                         Log.w(TAG, "setRepeatingRequest failed", e);
                     }
+                    // 会话配置好后再设置预览变换，避免视图尺寸尚未确定
+                    runOnUiThread(QrScanActivity.this::applyPreviewTransform);
                 }
 
                 @Override
@@ -319,29 +347,42 @@ public class QrScanActivity extends AppCompatActivity {
         }
     }
 
-    /** 竖屏下把相机画面旋转/铺满，避免预览被拉伸或躺倒（识别用的是原始帧，不受影响） */
+    /**
+     * 预览变换：Camera2 官方示例的等比铺满写法。
+     * setRectToRect 先把 view 映射到“宽高互换”的 buffer 矩形，
+     * 再用统一的 scale 放大铺满，最后按 sensor 角度旋转——全程只有一个缩放系数，
+     * 所以画面不会被横向拉伸。
+     */
     private void applyPreviewTransform() {
         int viewW = binding.preview.getWidth();
         int viewH = binding.preview.getHeight();
         if (viewW == 0 || viewH == 0 || captureSize == null) {
             return;
         }
+
+        float centerX = viewW / 2f;
+        float centerY = viewH / 2f;
         RectF viewRect = new RectF(0, 0, viewW, viewH);
         RectF bufferRect = new RectF(0, 0, captureSize.getHeight(), captureSize.getWidth());
-        bufferRect.offset(viewRect.centerX() - bufferRect.centerX(),
-                viewRect.centerY() - bufferRect.centerY());
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY());
 
         Matrix matrix = new Matrix();
         matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
         float scale = Math.max((float) viewH / captureSize.getHeight(),
                 (float) viewW / captureSize.getWidth());
-        matrix.postScale(scale, scale, viewRect.centerX(), viewRect.centerY());
-        matrix.postRotate(sensorOrientation, viewRect.centerX(), viewRect.centerY());
+        matrix.postScale(scale, scale, centerX, centerY);
+
+        int rotation = ((sensorOrientation + PREVIEW_ROTATION_OFFSET) % 360 + 360) % 360;
+        matrix.postRotate(rotation, centerX, centerY);
         binding.preview.setTransform(matrix);
     }
 
+    // ------------------------------------------------------------------
+    // 二维码解码
+    // ------------------------------------------------------------------
+
     private void onImageAvailable(ImageReader ir) {
-        Image image = null;
+        Image image;
         try {
             image = ir.acquireLatestImage();
         } catch (Exception e) {
@@ -351,11 +392,11 @@ public class QrScanActivity extends AppCompatActivity {
             return;
         }
         long now = System.currentTimeMillis();
-        if (finished || now - lastDecodeAt < DECODE_INTERVAL_MS || !decoding.compareAndSet(false, true)) {
+        if (finished || now - lastDecodeAt < DECODE_INTERVAL_MS
+                || !decoding.compareAndSet(false, true)) {
             image.close();
             return;
         }
-        lastDecodeAt = now;
 
         final int width = image.getWidth();
         final int height = image.getHeight();
@@ -368,6 +409,7 @@ public class QrScanActivity extends AppCompatActivity {
             return;
         }
         image.close();
+        lastDecodeAt = now;
 
         decodeExecutor.execute(() -> {
             try {
@@ -414,6 +456,9 @@ public class QrScanActivity extends AppCompatActivity {
     }
 
     private void decodeFrame(byte[] luminance, int width, int height) {
+        if (finished) {
+            return;
+        }
         try {
             PlanarYUVLuminanceSource source =
                     new PlanarYUVLuminanceSource(luminance, width, height, 0, 0, width, height, false);
@@ -442,7 +487,10 @@ public class QrScanActivity extends AppCompatActivity {
         });
     }
 
+    // ------------------------------------------------------------------
+
     private void closeCamera() {
+        cameraOpening = false;
         if (captureSession != null) {
             try {
                 captureSession.close();
@@ -467,13 +515,6 @@ public class QrScanActivity extends AppCompatActivity {
             }
             imageReader = null;
         }
-    }
-
-    @Override
-    protected void onStart() {
-        super.onStart();
-        // 从后台回来时 Surface 可能早已就绪，需要主动重开相机
-        startPreviewIfReady();
     }
 
     @Override

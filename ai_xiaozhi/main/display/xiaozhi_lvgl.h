@@ -8,6 +8,11 @@
 
 void xiaozhi_lvgl_init(void);
 
+/* 首页欢迎语（语音模式默认文案 / 激活成功 / 门铃模式退出后的复位文案）。
+ * 统一放这里，避免 lvgl.c、active.c、doorbell.c 三处各写一份导致不一致。
+ * 换行符 \n 由 LVGL 标签直接解释为换行。 */
+#define XIAOZHI_LVGL_WELCOME_TEXT "你好，我是AI监控\n唤醒词：小明同学，可以语音对话"
+
 /* 公用屏幕对象（lv_screen_active() 的唯一来源，首次调用时缓存）。
  * 所有模块创建控件都应挂到它上面，不要再各自调用 lv_screen_active()——
  * 现在只有一个默认屏，两者等价；一旦将来出现第二屏（lv_screen_load），
@@ -73,7 +78,7 @@ void xiaozhi_lvgl_set_text(char *text);
 /* 修改emoji的方法 */
 void xiaozhi_lvgl_set_emoji(char *emoji_name);
 
-/* 底部推流地址条（形如 "上位机连接：http://10.41.181.139/"）：
+/* 底部推流地址条（形如 "URL: http://10.41.181.139/"，12px 纯 ASCII 文案）：
  * SW3 单击调用本函数在“显示 / 隐藏”之间切换；显示时固定占屏幕最下一行
  * （宽 320、高 20），并置顶到标题/文本/监控全屏画面之上（层级最高）。
  * 地址取自 xiaozhi_http_url()，每次显示时重新读取设备实际 IP（WiFi 重连换 IP 也能跟上）；

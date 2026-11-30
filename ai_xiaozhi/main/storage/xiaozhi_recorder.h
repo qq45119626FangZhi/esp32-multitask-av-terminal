@@ -15,7 +15,7 @@
  *   2. 切片：单个文件最长 XIAOZHI_REC_SLICE_MS（默认 3 分钟，与需求一致），
  *      到点关闭当前文件再开新文件，避免 FAT 大文件写坏后全丢。
  *   3. 循环覆盖：开新片前检查剩余空间，低于保留水位就调 xiaozhi_sdcard_reclaim()
- *      从 DCIM 里删最旧的文件（只动 DCIM，不碰 LOG/CONFIG）。
+ *      删 xiaozhi/record 与 xiaozhi/door 里最旧的文件（不碰 log/config/ota/upload）。
  *   4. 卡满保护：回收后仍低于 XIAOZHI_REC_MIN_FREE_BYTES 时暂停写盘（状态 NO_SPACE），
  *      每 XIAOZHI_REC_RETRY_MS 重试，期间画面/语音完全不受影响。
  *   5. 异常掉盘降级：任何 fopen/fwrite/fsync 失败都立即关文件 → 卸载 SD
@@ -28,9 +28,9 @@
  *     录完立即 deinit 归还 PSRAM（s_cam_owned）。
  *
  * 目录与命名（与 xiaozhi_sdcard.h 的约定一致）
- *   /sdcard/DCIM/<YYYY-MM-DD>/REC_YYYYMMDD_HHMMSS.avi     连续录像
- *   /sdcard/DCIM/<YYYY-MM-DD>/EVT_YYYYMMDD_HHMMSS.avi     门铃事件录像（沿用事件 ID）
- *   未授时（SNTP 未成功）落 /sdcard/DCIM/BOOT/REC_BOOT_<开机秒>.avi
+ *   /sdcard/xiaozhi/record/<YYYY-MM-DD>/REC_YYYYMMDD_HHMMSS.avi   连续录像
+ *   /sdcard/xiaozhi/door/<YYYY-MM-DD>/EVT_YYYYMMDD_HHMMSS.avi     门铃事件录像（沿用事件 ID）
+ *   未授时（SNTP 未成功）落 <record|door>/BOOT/REC_BOOT_<开机秒>.avi
  *
  * 全部实现由 XIAOZHI_REC_ENABLE 控制，=0 时为空实现（不建任务、不申请缓冲），
  * 不影响既有语音/预览/门铃链路。
@@ -48,14 +48,25 @@
 /* 1 = 向门铃模块注入录像后端（门铃事件录 XIAOZHI_DOORBELL_RECORD_MS 秒） */
 #define XIAOZHI_REC_EVENT_ENABLE        1
 
-/* 录像帧率：摄像头预览 10fps，多的帧在 tap 里直接丢，不写盘 */
-#define XIAOZHI_REC_FPS                 8
+/* 录像帧率：按时间累加器节流（见 rec_throttle_allow），采集快于该值时均匀丢帧。
+ * 2026-11-30 由 8 提到 24（门铃需求：≥20fps，目标 24fps）。 */
+#define XIAOZHI_REC_FPS                 24
 
 /* 单个文件最长时长（ms）：需求规定单文件最长 3 分钟 */
 #define XIAOZHI_REC_SLICE_MS            180000
 
-/* 回填 AVI 头 + fsync 的周期（ms）：掉电最多丢这么多，文件仍可播 */
-#define XIAOZHI_REC_SYNC_MS             1000
+/* 回填 AVI 头 + fsync 的周期（ms）：掉电最多丢这么多，文件仍可播。
+ * 2026-11-30 由 1000 改为 3000：24fps 下 fsync 会周期性阻塞几百毫秒，
+ * 实测门铃 20s 事件录像平均只有 21.9fps（目标 24）。fsync 拉长到 3s 后
+ * 卡顿次数减少 2/3，掉电最多丢 3s（用户已确认可接受 2~3s）。 */
+#define XIAOZHI_REC_SYNC_MS             3000
+
+/* 门铃事件录像的状态灯（需求 2026-11-30）：
+ *   开始录制点亮 LED2（白色满亮度，颜色宏见 xiaozhi_led.h 的 XIAOZHI_LED_EVENT_*），
+ *   录完（20 s）熄灭；再次按铃重新点亮；切模式立刻熄灭。
+ * 监控模式的连续录像不点灯。0 = 关闭该功能。 */
+#define XIAOZHI_REC_EVENT_LED           1
+#define XIAOZHI_REC_EVENT_LED_INDEX     0 /* 0 = LED2（靠近 DIN 的第一颗） */
 
 /* 剩余空间巡检周期（ms） */
 #define XIAOZHI_REC_SPACE_CHECK_MS      5000

@@ -11,7 +11,7 @@
  *      xiaozhi_appmode 切到 XIAOZHI_MODE_DOORBELL 时回调 on_enter，
  *      已在该模式时再次长按回调 on_trigger（= 重复按铃）。
  *   2. 本模块负责：提示音（现场合成 PCM 双音，不依赖音频文件）、
- *      屏幕提示（文本 + emoji）、事件编号、SD 事件日志（/LOG/event.csv）、
+ *      屏幕提示（文本 + emoji）、事件编号、SD 事件日志（xiaozhi/log/event.csv）、
  *      云端事件上报，以及"开始录像"的钩子调度。
  *   3. 录像后端通过 xiaozhi_doorbell_set_recorder() 注入（M2 摄像头 +
  *      M5 MJPEG-AVI 录像模块完成后注册）；未注册时只打印 WARN 并跳过，
@@ -33,7 +33,7 @@
 /* 1 = 向云端上报门铃事件（ws 未连接时自动跳过） */
 #define XIAOZHI_DOORBELL_WS_NOTIFY 1
 
-/* 1 = 每次事件追加一行到 /sdcard/LOG/event.csv（SD 未挂载时跳过）
+/* 1 = 每次事件追加一行到 /sdcard/xiaozhi/log/event.csv（SD 未挂载时跳过）
  * 当前置 0：调试三模切换期间不向卡写任何数据，改为只打串口日志 */
 #define XIAOZHI_DOORBELL_LOG_ENABLE 0
 

@@ -22,6 +22,7 @@
 #include "xiaozhi_camera.h"
 #include "xiaozhi_camview.h"
 #include "xiaozhi_doorbell.h"
+#include "xiaozhi_led.h"
 #include "xiaozhi_sdcard.h"
 
 #define TAG "recorder"
@@ -130,6 +131,13 @@ static bool s_cam_owned = false;
 
 /* 帧间隔（微秒） */
 static int64_t s_frame_gap_us = 1000000 / XIAOZHI_REC_FPS;
+
+/* 下一帧允许写盘的时刻（时间累加器，见 rec_throttle_allow） */
+static int64_t s_next_due_us = 0;
+
+/* 自取帧（门铃事件录像）下一帧允许 grab 的时刻：传感器实际 ~50fps，
+ * 业务只要 24fps，按 XIAOZHI_CAM_FPS(30) 取帧即可，多取只是白耗 DMA/PSRAM。 */
+static int64_t s_cam_next_us = 0;
 
 /* -------------------------------------------------------------------------- */
 /* 小工具                                                                      */
@@ -459,23 +467,25 @@ static esp_err_t avi_close(rec_avi_t *a)
 /* 文件命名                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/* 生成目录 + 文件路径：/sdcard/DCIM/<日期>/<文件名主体>.avi
- *   连续录像：REC_<YYYYMMDD_HHMMSS>.avi
- *   事件录像：直接沿用门铃事件 ID（EVT_<YYYYMMDD_HHMMSS>.avi），不再拼时间戳
- * 未授时落 /sdcard/DCIM/BOOT/，绝不写 1970 的假时间 */
+/* 生成目录 + 文件路径：<record|door>/<日期>/<文件名主体>.avi
+ *   连续录像：/sdcard/xiaozhi/record/<日期>/REC_<YYYYMMDD_HHMMSS>.avi
+ *   事件录像：/sdcard/xiaozhi/door/<日期>/EVT_<YYYYMMDD_HHMMSS>.avi（沿用门铃事件 ID）
+ * 未授时落 .../<root>/BOOT/，绝不写 1970 的假时间 */
 static void rec_build_path(char *dir, size_t dir_len, char *path, size_t path_len)
 {
     char base[64];
     time_t now = time(NULL);
     struct tm tm_now;
     bool synced = (now >= 1700000000) && (localtime_r(&now, &tm_now) != NULL);
+    /* 监控连续录像进 record/，门铃事件录像进 door/（循环覆盖只清这两个目录） */
+    const char *root = s_event ? XIAOZHI_SD_DOOR_DIR : XIAOZHI_SD_RECORD_DIR;
 
     if (synced) {
         char day[16];
         strftime(day, sizeof(day), "%Y-%m-%d", &tm_now);
-        snprintf(dir, dir_len, "%s/DCIM/%s", XIAOZHI_SD_MOUNT_POINT, day);
+        snprintf(dir, dir_len, "%s/%s", root, day);
     } else {
-        snprintf(dir, dir_len, "%s/DCIM/BOOT", XIAOZHI_SD_MOUNT_POINT);
+        snprintf(dir, dir_len, "%s/BOOT", root);
     }
 
     if (s_base_from_id) {
@@ -522,6 +532,53 @@ static int rec_pool_acquire(void)
     return -1;
 }
 
+/* 帧节流：时间累加器（不是"最小间隔"）。
+ *
+ * 为什么要用累加器：摄像头实际出帧 ~25~30fps、目标 24fps 时，如果只判断
+ * "距上一帧不足 41.6ms 就丢"，采集间隔 35.7ms 会让相邻两帧正好被成对丢掉，
+ * 实际只剩 14fps。累加器按平均值排队（每帧把截止时间后移一个周期），
+ * 27 帧里只丢 3 帧，长期平均严格等于 XIAOZHI_REC_FPS。
+ *
+ * 卡顿保护：若因 fsync/写盘阻塞导致延迟超过一个周期，把截止时间重置到
+ * "现在 + 一个周期"，避免恢复后连写补帧造成码率抖动。 */
+static bool rec_throttle_allow(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (s_next_due_us == 0) {
+        s_next_due_us = now;
+    }
+    if (now < s_next_due_us) {
+        return false;
+    }
+    s_next_due_us += s_frame_gap_us;
+    if (s_next_due_us <= now) {
+        s_next_due_us = now + s_frame_gap_us;
+    }
+    return true;
+}
+
+/* 自取帧限速：到点返回 true（可以 grab），不到点返回 false（本轮回调让出 CPU） */
+static bool rec_cam_pace_allow(void)
+{
+#if XIAOZHI_CAM_FPS > 0
+    const int64_t gap = 1000000 / XIAOZHI_CAM_FPS;
+    int64_t now = esp_timer_get_time();
+    if (s_cam_next_us == 0) {
+        s_cam_next_us = now;
+    }
+    if (now < s_cam_next_us) {
+        return false;
+    }
+    s_cam_next_us += gap;
+    if (s_cam_next_us <= now) {
+        s_cam_next_us = now + gap;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
 /* camview 预览任务的帧回调：只做"节流 + 拷贝 + 入队"，绝不写盘 */
 static void rec_on_frame(const uint8_t *jpeg, size_t len, int w, int h, void *ctx)
 {
@@ -534,10 +591,10 @@ static void rec_on_frame(const uint8_t *jpeg, size_t len, int w, int h, void *ct
         return;
     }
 
-    int64_t now = esp_timer_get_time();
-    if (s_last_write_us != 0 && (now - s_last_write_us) < s_frame_gap_us) {
-        return; /* 预览 10fps → 录像 8fps，多余的帧直接丢 */
+    if (!rec_throttle_allow()) {
+        return; /* 采集快于目标帧率，多余帧直接丢 */
     }
+    int64_t now = esp_timer_get_time();
 
     int slot = rec_pool_acquire();
     if (slot < 0) {
@@ -629,22 +686,22 @@ static void rec_try_open(void)
         return;
     }
 
-    /* 卡满保护：先循环删除 DCIM 里最旧的文件 */
+    /* 卡满保护：先循环删除 xiaozhi/record 与 xiaozhi/door 里最旧的文件 */
     /* 循环覆盖：每次开新片前检查保留水位（不是等到卡快满才一次性大删，
      * 这样每片只需删掉 1~2 个最旧文件，写盘更平稳） */
     uint64_t keep = rec_keep_free_target();
     uint64_t free_bytes = xiaozhi_sdcard_free_bytes();
     if (free_bytes < keep) {
-        ESP_LOGW(TAG, "free %llu KB < keep %llu KB, delete oldest in DCIM",
-                 (unsigned long long)(free_bytes / 1024), (unsigned long long)(keep / 1024));
+        ESP_LOGW(TAG, "free %u KB < keep %u KB, reclaim record/door",
+                 (unsigned)(free_bytes / 1024), (unsigned)(keep / 1024));
         (void)xiaozhi_sdcard_reclaim(keep);
         free_bytes = xiaozhi_sdcard_free_bytes();
         if (free_bytes < XIAOZHI_REC_MIN_FREE_BYTES) {
             rec_set_reason("card full");
             s_state = XIAOZHI_REC_STATE_NO_SPACE;
             s_retry_at_us = esp_timer_get_time() + (int64_t)XIAOZHI_REC_RETRY_MS * 1000;
-            ESP_LOGW(TAG, "still only %llu KB free, recording paused",
-                     (unsigned long long)(free_bytes / 1024));
+            ESP_LOGW(TAG, "still only %u KB free, recording paused",
+                     (unsigned)(free_bytes / 1024));
             return;
         }
     }
@@ -653,7 +710,8 @@ static void rec_try_open(void)
     char path[176];
     rec_build_path(dir, sizeof(dir), path, sizeof(path));
 
-    if (xiaozhi_sdcard_ensure_dir(dir) != ESP_OK) {
+    /* 逐级建：<record|door>/<日期> 两级一次建出来 */
+    if (xiaozhi_sdcard_ensure_path(dir) != ESP_OK) {
         rec_degrade("mkdir failed");
         return;
     }
@@ -672,6 +730,8 @@ static void rec_try_open(void)
     s_slice_start_us = esp_timer_get_time();
     s_space_check_us = s_slice_start_us;
     s_last_write_us = 0;
+    s_next_due_us = 0;   /* 新文件从第一帧重新排节流时刻 */
+    s_cam_next_us = 0;   /* 自取帧节拍同样重置 */
     s_file_open = true;
     s_state = XIAOZHI_REC_STATE_RECORDING;
     s_retry_at_us = 0;
@@ -710,11 +770,10 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
 
     /* 事件录像（自己 grab）时在这里节流；监控模式由 tap 节流 */
     if (s_cam_owned) {
-        int64_t now = esp_timer_get_time();
-        if (s_last_write_us != 0 && (now - s_last_write_us) < s_frame_gap_us) {
+        if (!rec_throttle_allow()) {
             return;
         }
-        s_last_write_us = now;
+        s_last_write_us = esp_timer_get_time();
     }
 
     if (s_avi.frames == 0 && w > 0 && h > 0) {
@@ -747,8 +806,10 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
         int64_t win_us = now - s_win_start_us;
         if (win_us >= 3000000) {
             s_fps = (float)s_win_frames * 1000000.0f / (float)win_us;
-            ESP_LOGI(TAG, "%.1f fps, session %u files / %llu KB / drop %u", s_fps, (unsigned)s_session_files,
-                     (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped);
+            /* 定点整数代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
+            unsigned fps10 = (unsigned)(s_fps * 10.0f + 0.5f);
+            ESP_LOGI(TAG, "%u.%u fps, session %u files / %u KB / drop %u", fps10 / 10U, fps10 % 10U,
+                     (unsigned)s_session_files, (unsigned)(s_session_bytes / 1024), (unsigned)s_dropped);
             s_win_start_us = now;
             s_win_frames = 0;
         }
@@ -759,8 +820,26 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
 /* 停止清理                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/* 门铃事件录像状态灯：点亮/熄灭 LED2（监控模式连续录像不会走到这里的点亮分支）。
+ * 2026-11-30：绿色 → 白色满亮度（R/G/B 全 255）。 */
+static void rec_event_led(bool on)
+{
+#if XIAOZHI_REC_EVENT_LED
+    (void)xiaozhi_led_set(XIAOZHI_REC_EVENT_LED_INDEX,
+                          on ? XIAOZHI_LED_EVENT_R : 0,
+                          on ? XIAOZHI_LED_EVENT_G : 0,
+                          on ? XIAOZHI_LED_EVENT_B : 0);
+#else
+    (void)on;
+#endif
+}
+
 static void rec_release_resources(void)
 {
+    /* 事件录像结束/被切模式打断 → 立刻灭灯（需求：切其它模式直接关闭 LED2） */
+    if (s_event) {
+        rec_event_led(false);
+    }
     if (s_tap_registered) {
         (void)xiaozhi_camview_set_frame_tap(XIAOZHI_CAMVIEW_TAP_RECORDER, NULL, NULL);
         s_tap_registered = false;
@@ -796,8 +875,19 @@ static void rec_task(void *arg)
     rec_frame_t f;
 
     for (;;) {
-        bool got = (xQueueReceive(s_queue, &f, pdMS_TO_TICKS(50)) == pdTRUE);
+        /* 门铃事件录像（摄像头归本模块独占）时不能等队列：tap 不会来帧，
+         * 每轮白等 50ms 会把帧率锁死在 ~20fps 以下。此时直接去 grab，
+         * grab 自身会阻塞到下一帧（传感器出帧节奏），不会空转。 */
+        const TickType_t rx_wait = s_cam_owned ? 0 : pdMS_TO_TICKS(50);
+        bool got = (xQueueReceive(s_queue, &f, rx_wait) == pdTRUE);
         int64_t now = esp_timer_get_time();
+
+        /* 事件录像自己 grab 时按 XIAOZHI_CAM_FPS 限速：传感器能到 ~50fps，
+         * 写盘目标只有 24fps，多取的帧只是白耗 DMA 带宽。 */
+        if (s_cam_owned && s_want && !got && !rec_cam_pace_allow()) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
 
         /* 1. 未要求录像：收尾并清空残留帧 */
         if (!s_want) {
@@ -817,8 +907,8 @@ static void rec_task(void *arg)
 
         /* 2. 事件录像到点：关文件、释放摄像头 */
         if (s_event && s_deadline_us > 0 && now >= s_deadline_us) {
-            ESP_LOGI(TAG, "event record finished (%u files, %llu KB)", (unsigned)s_session_files,
-                     (unsigned long long)(s_session_bytes / 1024));
+            ESP_LOGI(TAG, "event record finished (%u files, %u KB)", (unsigned)s_session_files,
+                     (unsigned)(s_session_bytes / 1024));
             if (s_file_open) {
                 rec_close_file();
             }
@@ -1006,9 +1096,9 @@ esp_err_t xiaozhi_recorder_init(void)
 #endif
 
     s_inited = true;
-    ESP_LOGI(TAG, "init ok: %d/%d frame buffers, continuous=%d, event=%d, slice=%u ms, keep-free=%llu MB",
+    ESP_LOGI(TAG, "init ok: %d/%d frame buffers, continuous=%d, event=%d, slice=%u ms, keep-free=%u MB",
              pool_ok, XIAOZHI_REC_POOL_FRAMES, XIAOZHI_REC_MONITOR_CONTINUOUS, XIAOZHI_REC_EVENT_ENABLE,
-             (unsigned)XIAOZHI_REC_SLICE_MS, (unsigned long long)(XIAOZHI_REC_KEEP_FREE_BYTES / (1024 * 1024)));
+             (unsigned)XIAOZHI_REC_SLICE_MS, (unsigned)(XIAOZHI_REC_KEEP_FREE_BYTES / (1024 * 1024)));
     return ESP_OK;
 }
 
@@ -1109,6 +1199,10 @@ esp_err_t xiaozhi_recorder_start_event(const char *event_id, uint32_t duration_m
     s_want = true;
     s_retry_at_us = 0;
     s_last_write_us = 0;
+    s_next_due_us = 0;
+
+    /* 门铃事件录像开始 → 点亮 LED2；到点结束在 rec_release_resources() 里熄灭 */
+    rec_event_led(true);
 
     ESP_LOGI(TAG, "event record start: prefix=%s duration=%u ms", s_prefix, (unsigned)duration_ms);
     return ESP_OK;
@@ -1136,8 +1230,11 @@ void xiaozhi_recorder_stop(void)
 
     rec_release_resources();
 
-    ESP_LOGI(TAG, "record stop: %u files, %llu KB, %u dropped, last fps %.1f", (unsigned)s_session_files,
-             (unsigned long long)(s_session_bytes / 1024), (unsigned)s_dropped, s_fps);
+    /* 定点整数代替 %.1f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
+    unsigned last_fps10 = (unsigned)(s_fps * 10.0f + 0.5f);
+    ESP_LOGI(TAG, "record stop: %u files, %u KB, %u dropped, last fps %u.%u", (unsigned)s_session_files,
+             (unsigned)(s_session_bytes / 1024), (unsigned)s_dropped, last_fps10 / 10U,
+             last_fps10 % 10U);
     s_state = XIAOZHI_REC_STATE_IDLE;
     s_session_files = 0;
     s_session_bytes = 0;

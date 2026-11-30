@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">小智监控</string>
-    <string name="title_prefix">AI小智 · </string>
+    <string name="app_name">AI监控</string>
+    <string name="title_prefix">AI监控 · </string>
     <string name="mode_unknown">--</string>
     <string name="mode_voice">语音</string>
     <string name="mode_doorbell">门铃</string>
@@ -17,6 +17,13 @@
     <string name="download_started">开始下载：%1$s</string>
     <string name="up_level">上一级</string>
     <string name="sd_root">/sdcard</string>
+
+    <!-- 长按删除 -->
+    <string name="delete_title">删除确认</string>
+    <string name="delete_dir_message">删除目录「%1$s」？\n目录中所有文件与子目录都会被一并删除，无法恢复。</string>
+    <string name="delete_file_message">删除文件「%1$s」？\n删除后无法恢复。</string>
+    <string name="delete_action">删除</string>
+    <string name="delete_cancel">取消</string>
 
     <!-- OTA 升级页 -->
     <string name="ota_title">OTA 升级</string>

@@ -15,8 +15,9 @@ android {
         applicationId = "com.xiaozhi.display"
         minSdk = 26
         targetSdk = 33
-        versionCode = 1
-        versionName = "1.0"
+        // v2：下载页显示实时速率（200ms 采样 + 指数平滑），下载缓冲 16KB → 64KB
+        versionCode = 2
+        versionName = "2.0"
     }
 
     buildTypes {

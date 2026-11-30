@@ -93,13 +93,14 @@
             android:layout_height="6dp"
             android:max="100" />
 
+        <!-- 两行：百分比 + 实时速率 + 已下载/总大小 + 文件名，长文件名也不会把速率挤掉 -->
         <TextView
             android:id="@+id/tvDownload"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:ellipsize="middle"
-            android:singleLine="true"
+            android:ellipsize="end"
+            android:maxLines="2"
             android:textColor="@color/textSub"
             android:textSize="12sp" />
     </LinearLayout>

@@ -191,7 +191,9 @@ public final class SdDownloader {
                 total = entry.getSize();
             }
 
-            byte[] buf = new byte[16384];
+            /* 板子按 16 KB 分块发送，手机侧用 64 KB 缓冲一次多收几块，
+             * 减少读循环次数（实测对 1 MB/s 左右的局域网下载有明显帮助） */
+            byte[] buf = new byte[65536];
             long done = 0;
             int n;
             try (InputStream in = conn.getInputStream()) {

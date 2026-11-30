@@ -10,6 +10,7 @@ import android.view.View;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -60,12 +61,22 @@ public class FileBrowserActivity extends AppCompatActivity {
         baseUrl = DeviceConfig.getBaseUrl(this);
         viewModel = new ViewModelProvider(this).get(FileViewModel.class);
 
-        adapter = new FileAdapter(this::onEntryClick);
+        adapter = new FileAdapter(new FileAdapter.OnEntryClick() {
+            @Override
+            public void onClick(SdEntry entry) {
+                onEntryClick(entry);
+            }
+
+            @Override
+            public void onLongClick(SdEntry entry) {
+                confirmDelete(entry);
+            }
+        });
         binding.rvFiles.setLayoutManager(new LinearLayoutManager(this));
         binding.rvFiles.setAdapter(adapter);
 
         binding.btnUp.setOnClickListener(v -> goUp());
-        binding.tvFooter.setText("来源：" + baseUrl + " · 长按首页标题可改地址");
+        binding.tvFooter.setText("来源：" + baseUrl + " · 点击进入/下载，长按删除");
 
         observeViewModel();
         viewModel.load(baseUrl, "");
@@ -136,6 +147,28 @@ public class FileBrowserActivity extends AppCompatActivity {
         } else {
             download(entry);
         }
+    }
+
+    /** 长按条目：确认后删除。目录会连同其中所有文件与子目录一起删除。 */
+    private void confirmDelete(SdEntry entry) {
+        if (viewModel.isDeleting()) {
+            Toast.makeText(this, "正在删除，请稍候…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (viewModel.isDownloading()) {
+            Toast.makeText(this, "正在下载，请稍候…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String message = entry.isDir()
+                ? getString(R.string.delete_dir_message, entry.getName())
+                : getString(R.string.delete_file_message, entry.getName());
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.delete_title)
+                .setMessage(message)
+                .setNegativeButton(R.string.delete_cancel, null)
+                .setPositiveButton(R.string.delete_action,
+                        (dialog, which) -> viewModel.delete(baseUrl, entry))
+                .show();
     }
 
     private void goUp() {
