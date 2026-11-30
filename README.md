@@ -64,10 +64,10 @@ V5 主要变化包括：产品化改名（AI小智 → AI监控）、设备详�
 ## 系统架构
 
 ```text
-                         ┌──────────────────────── Android 上位机 ────────────────────────┐
-                         │ 配网二维码 / 模式切换 / MJPEG 预览 / SD 文件浏览下载 / OTA       │
+                         ┌──────────────────── Android 上位机「AI监控」 ──────────────────┐
+                         │ 配网二维码 / 模式切换 / MJPEG 预览 / SD 浏览下载删除 / OTA       │
                          └───────────────────────────┬───────────────────────────────────┘
-                                                     │ HTTP / WebSocket
+                                                     │ HTTP 80 / WSS / TCP 8080
 ┌────────────────────────────────────────────────────▼────────────────────────────────────────┐
 │                                ESP32-S3 下位机（ai_xiaozhi）                                │
 │                                                                                              │
@@ -77,12 +77,12 @@ V5 主要变化包括：产品化改名（AI小智 → AI监控）、设备详�
 │       │              │              │              │              │                          │
 │  ┌────▼──────────────▼──────────────▼──────────────▼──────────────▼─────────────────────┐   │
 │  │                      FreeRTOS 任务 + 环形缓冲（PSRAM 优先）                         │   │
-│  │  appmode / SR+VAD / Opus / WebSocket / cam_preview / recorder / httpd / OTA / LED    │   │
+│  │ appmode / SR+VAD / Opus / WebSocket / cam_preview / cam_disp / recorder / http_net   │   │
 │  └────┬──────────────┬──────────────┬──────────────┬──────────────┬─────────────────────┘   │
 │       │              │              │              │              │                          │
-│  ┌────▼─────┐   ┌────▼─────┐   ┌────▼─────┐   ┌────▼─────┐   ┌────▼─────┐                   │
-│  │ LVGL UI │   │ 云端激活 │   │ WSS 对话 │   │ 本地 Web │   │ 双 OTA   │                   │
-│  └──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘                   │
+│  ┌────▼─────┐   ┌────▼─────┐   ┌────▼─────┐   ┌────▼─────┐   ┌────▼─────┐   ┌──────────┐   │
+│  │ LVGL UI │   │ 云端激活 │   │ WSS 对话 │   │ 本地 Web │   │ 双 OTA   │   │ TCP 8080 │   │
+│  └──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘   │
 └──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -332,26 +332,70 @@ OV2640（QVGA JPEG，传感器约 50 fps，应用侧取帧限速 30 fps）
 - 校时：SNTP `ntp.aliyun.com`，时区 `CST-8`，开机拿到 IP 后同步一次。
 - 语音对话所用大模型由小智后端配置；源码中未硬编码具体模型名称。
 
-### 本地 HTTP API
+### 本地 HTTP API（端口 80）
 
 设备监听 80 端口，浏览器或 Android App 可直接访问 `http://<设备IP>/`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/`、`/index.html` | 首页：当前模式、录像状态、SD 容量、实时预览与目录入口 |
-| GET | `/list?dir=...` | 浏览 SD 卡目录页（HTML） |
-| GET | `/download?path=...` | 下载文件（`.avi` / `.jpg` / `.csv`） |
-| GET | `/stream` | MJPEG 实时预览，multipart/x-mixed-replace |
-| GET | `/api/status` | 状态 JSON，供网页/App 轮询 |
-| GET | `/api/list?dir=...` | 目录 JSON，供 Android App 使用 |
+| GET | `/`、`/index.html` | 内置网页：当前模式、录像状态、SD 容量、实时预览、文件浏览、上传与 OTA |
+| GET | `/list?dir=...` | 目录列表 HTML 页，服务端分块输出，`path` 相对 `/sdcard` |
+| GET / HEAD | `/download?path=...` | 下载文件，支持 Range（206），HEAD 探测大小 |
+| GET | `/stream` | MJPEG 实时预览（仅监控模式），15 fps 目标、约 130 ms 缓冲 |
+| GET | `/api/status` | 状态 JSON：`mode/rec/file/frames/fps/cam_fps/dropped/files/reason/sd_ready/sd_free_mb/stream/ver/slot/ota` |
+| GET | `/api/list?dir=...` | 目录 JSON `name/path/dir/size`，App 使用，先目录后文件 |
 | GET | `/api/mode?set=...` | 切换模式：`voice` / `doorbell` / `monitor` / `next` |
+| POST | `/api/upload` | 上位机上传文件到 SD（`xiaozhi/upload`；建多级目录需带 `mkdir=1`） |
+| POST | `/api/delete?path=...` | 删除文件/目录；目录递归删除，返回 `{"ok":true,"deleted":N,"failed":M}` |
 | GET | `/api/ota/list` | OTA 包列表 |
 | GET | `/api/ota/status` | OTA 状态 |
 | POST | `/api/ota/apply` | 应用指定 OTA 包 |
 | POST | `/api/ota/upload` | 上传 OTA 包 |
 | POST | `/api/ota/reboot` | 重启设备 |
+| GET / POST | `/api/dbg_send`、`/api/dbg_recv`、`/api/dbg_udp` | 带宽诊断（不碰 SD） |
 
-路径参数只接受 `/sdcard` 下的相对路径，拒绝 `..` 与绝对路径；大文件下载按 4 KB 分块 chunked 发送。
+路径参数只接受 `/sdcard` 下的相对路径，拒绝 `..`、绝对路径与空路径；大文件下载按 4 KB 分块 chunked 发送。
+
+### TCP 二进制通道（端口 8080）
+
+`xiaozhi_net` 提供 PC 上位机批量传输能力，支持 `LS`（列目录）、`GET`（下载）、`PUT`（上传）、`DEL`（删除），协议详见 `internet/xiaozhi_net.h`。
+
+---
+
+## 文件管理与 SD 目录
+
+App「AI监控」的 SD 文件页与内置网页共用同一套 HTTP 接口，**板上不缓存任何文件状态，删除即真删 FATFS**。
+
+| 能力 | App（`xiaozhi-android-display`） | 内置网页 |
+|---|---|---|
+| 浏览目录 | `GET /api/list?dir=`，先目录后文件 | `GET /list?dir=`，服务端分块渲染 |
+| 下载 | 点文件 → `GET /download?path=`，完成后提示完整路径 | 点文件名 → 浏览器下载 |
+| 删除 | 长按条目 → 确认弹窗 → `POST /api/delete?path=` | 不提供，避免误触 |
+| 上传 | OTA 页推固件包 | 网页选择文件 → `POST /api/upload` |
+
+V5 删除逻辑：
+
+- 文件直接 `unlink`；目录递归删除其中所有文件与子目录，逐层清空后 `rmdir`。
+- 整棵子树由一次请求完成，返回 `{"ok":true,"deleted":N,"failed":M}`；有失败项时返回 HTTP 500 但仍带计数。
+- 路径校验只接受相对 `/sdcard` 的路径，`..`、绝对路径、空路径一律 `400`；卡未就绪 `503`，目标不存在 `404`。
+- 若删除目标包含正在写的录像文件，固件先 `xiaozhi_recorder_stop()` 再删，连续录像删除完成后自动 `start_continuous()` 恢复。
+- 递归在 httpd 任务内执行，子路径使用 `malloc`/`free`，不压 4 KB 任务栈，深度上限 8 层。
+- 删除成功后 App 自动刷新当前目录；`record`/`door` 被删空后不自动重建，下次录像前按需创建。
+
+下载落地（App）：Android 10+ 走 MediaStore，图片/视频进 `DCIM/Xiaozhi`（相册可见），其它文件进 `Download/Xiaozhi`；Android 9 及以下写公共目录并用 `MediaScannerConnection` 扫描入库。下载与删除共用同一个单线程队列，不会并发抢 SD 卡。
+
+### SD 卡目录
+
+```text
+/sdcard/xiaozhi/record/<YYYY-MM-DD>/REC_*.avi   监控连续录像（3 分钟切片）
+/sdcard/xiaozhi/door/<YYYY-MM-DD>/EVT_*.avi     门铃事件录像 + SNAP_*.jpg 抓拍
+/sdcard/xiaozhi/log/event.csv                   门铃事件日志（当前开关关闭）
+/sdcard/xiaozhi/config/                         配置
+/sdcard/xiaozhi/ota/                            OTA 固件包
+/sdcard/xiaozhi/upload/                         上位机上传
+```
+
+未授时（SNTP 未成功）时落在各自的 `BOOT/` 子目录。
 
 ---
 
@@ -359,18 +403,25 @@ OV2640（QVGA JPEG，传感器约 50 fps，应用侧取帧限速 30 fps）
 
 ### ESP32 下位机
 
-推荐环境：ESP-IDF 5.3.4，目标 `esp32s3`。
+推荐环境：ESP-IDF 5.3.4，目标 `esp32s3`。必须使用 IDF 自带 Python，避免与系统 Python 版本冲突。
 
-```powershell
-cd ai_xiaozhi
-idf.py set-target esp32s3
-idf.py menuconfig
-idf.py build
-idf.py -p COMx flash monitor
+```bat
+set IDF_TOOLS_PATH=D:\C_Project_IDE\esp\v5.3.4
+set IDF_PYTHON_ENV_PATH=D:\C_Project_IDE\esp\v5.3.4\tools\python\v5.3.4\venv
+set IDF_PYTHON_CHECK_CONSTRAINTS=0
+set PATH=D:\C_Project_IDE\esp\v5.3.4\tools\python\v5.3.4\venv\Scripts;%PATH%
+call D:\C_Project_IDE\esp\v5.3.4\esp-idf\export.bat
+
+cd /d F:\C202606\project\ESP\esp32-multitask-av-terminal\ai_xiaozhi
+idf.py -DXZ_OTA_VER=5.0.0 build
+idf.py -p COM6 flash
 ```
 
-- `COMx` 替换为实际串口号。
-- 串口波特率 115200。
+- 版本号走 CMake 缓存，改版本必须显式传 `-DXZ_OTA_VER=...`。
+- `COM6` 替换为实际串口号；串口波特率 115200。
+- 日志级别默认为 WARN（2），`ESP_LOGI` 被编译期删除；要抓帧率/状态日志需临时把 `CONFIG_LOG_DEFAULT_LEVEL`、`CONFIG_LOG_MAXIMUM_LEVEL` 调回 3。
+- 实时帧率可通过 `curl http://<ip>/api/status` 查看 `fps`（录像实测）和 `cam_fps`（采集实测）。
+- 烧录后如果串口被 `esp_idf_monitor` 的 Python 进程占用，先结束该进程再烧录。
 - 分区表使用 `partitions.csv`，双 OTA 槽：
 
 ```text
@@ -381,8 +432,6 @@ model     data spiffs  0x12000   0x4e000
 ota_0     app  ota_0    0x60000   0x3d0000
 ota_1     app  ota_1    0x430000  0x3d0000
 ```
-
-> 注意：当前工作树中只找到 `ai_xiaozhi/main/CMakeLists.txt`，未找到 `ai_xiaozhi/CMakeLists.txt`。但 `pack_ota.ps1` 与 `main.c` 注释均引用根 `CMakeLists.txt`。从干净源码构建前，请补齐/恢复该文件，否则 `idf.py` 无法正常初始化工程。
 
 ### Android 上位机
 
@@ -405,32 +454,33 @@ sdk.dir=D:\Android\SDK
 
 ## OTA 升级
 
+- 当前固件版本 **V5（5.0.0）**，版本号唯一来源为工程级 `CMakeLists.txt` 的 `XZ_OTA_VER`。
 - 分区采用双 OTA 槽，升级只更新 app 分区；`srmodels`、bootloader、分区表仍需 USB 烧录。
 - 设备启动流程走到 `app_main()` 末尾后调用 `xiaozhi_ota_mark_valid()`，取消“下次自动回退旧分区”。
 - 支持两种入口：
-  - 手机/浏览器通过 `/api/ota/upload` 推送升级包；
-  - 将升级包放入 SD 卡 `/sdcard/OTA`，通过设备详情页或 App 选择安装。
+  - 手机/浏览器通过 `POST /api/ota/upload` 推送升级包，固件边写 flash 同时存一份到 SD 卡；
+  - 将升级包放入 SD 卡 `/sdcard/xiaozhi/ota/`，通过设备详情页或 App 选择安装。
+- OTA API：`GET /api/ota/list`、`GET /api/ota/status`、`POST /api/ota/apply`、`POST /api/ota/upload`、`POST /api/ota/reboot`。
 - `tools/pack_ota.ps1` 可批量生成多版本 app 镜像：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1
-powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1 -Versions 1.0.0,2.0.0,3.0.0
+powershell -ExecutionPolicy Bypass -File tools\pack_ota.ps1 -Versions 5.0.0
 ```
 
-
-可用 `-IdfProfile` 覆盖。产物位于 `ai_xiaozhi/OTA/ai_xiaozhi_V1.0.bin` 等文件，内容即 `build\atguigu_aixiaozhi.bin` app 镜像。
+可用 `-IdfProfile` 覆盖 IDF 环境脚本路径。产物位于 `ai_xiaozhi/OTA/ai_xiaozhi_V5.0.bin` 等文件，内容即 `build\atguigu_aixiaozhi.bin` app 镜像。
 
 ---
 
 ## Android 上位机
 
-Android 工程位于 `xiaozhi-android-display/`，采用 MVVM + ViewBinding：
+Android 工程位于 `xiaozhi-android-display/`，App 名称为 **AI监控**，采用 MVVM + ViewBinding：
 
 - `data/`：封装 HTTP API、MJPEG 流、OTA API 与 SD 条目模型。
 - `ui/`：`MainActivity`、`FileBrowserActivity`、`OtaActivity`。
-- `viewmodel/`：状态持有与异步任务调度。
+- `viewmodel/`：状态持有与异步任务调度；下载与删除共用 `FileViewModel.executor` 单线程队列，避免并发抢 SD 卡。
 
-上位机与设备共用同一套 HTTP 接口，所有网络调用为阻塞式，必须在子线程执行。App 会优先请求 `/api/list` 的 JSON；旧固件没有该接口时回退解析 `/list` 的 HTML。
+上位机与设备共用同一套 HTTP 接口，所有网络调用为阻塞式，必须在子线程执行。App 会优先请求 `/api/list` 的 JSON；旧固件没有该接口时回退解析 `/list` 的 HTML。SD 文件页支持长按条目删除，删除前弹确认框，成功后自动刷新当前目录；下载进行中屏蔽删除，反之亦然。
 
 ---
 
@@ -444,6 +494,53 @@ Android 工程位于 `xiaozhi-android-display/`，采用 MVVM + ViewBinding：
 6. 默认进入语音模式；可通过 SW2、语音指令或 HTTP 接口切换模式。
 7. 手机浏览器访问 `http://<设备IP>/`，或打开 Android App；SW3 单击可在屏幕底部显示该地址。
 8. 切到监控模式后，摄像头、预览、录像与 `/stream` 才启动；切走时释放摄像头与画面资源。
+
+---
+
+## V5 关键参数
+
+| 项目 | 值 | 位置 |
+|---|---|---|
+| 固件版本 | **5.0.0（V5，当前版本）** | 工程级 `CMakeLists.txt` 的 `XZ_OTA_VER` |
+| 摄像头输出帧率上限 | 30 fps（传感器约 50 fps，多余丢弃） | `XIAOZHI_CAM_FPS` |
+| 门铃事件录像帧率 | 24 fps（实测 24.0 fps，479 帧/20 s） | `XIAOZHI_REC_FPS` |
+| 门铃事件时长 | 20 s | `XIAOZHI_DOORBELL_RECORD_MS` |
+| 监控录像帧率 | 24 fps（实测 23.3~23.8） | `XIAOZHI_REC_FPS` |
+| 监控切片 | 180 s | `XIAOZHI_REC_SLICE_MS` |
+| 画面刷新目标 | 15 fps | `XIAOZHI_CAMVIEW_FULL_FPS` |
+| 推流目标帧率 | 15 fps（2 帧环形缓冲） | `XIAOZHI_HTTP_STREAM_FPS` |
+| 显示缓冲 | 320×240 JPEG 64 KB / 解码 153 KB | `CAMVIEW_DISP_BUF_MAX` |
+| AVI fsync 周期 | 3000 ms | `XIAOZHI_REC_SYNC_MS` |
+| 卡满保护阈值 | 保留 500 MB / 最少 16 MB | `XIAOZHI_REC_KEEP_FREE_BYTES` |
+| 取帧池 | 4 帧 × 64 KB（PSRAM） | `XIAOZHI_REC_POOL_FRAMES` |
+| JPEG 质量 | 12（画质优先，不下调） | `XIAOZHI_CAM_JPEG_QUALITY` |
+| SD 时钟 | 40 MHz（失败自动 40→20→10→5） | `XIAOZHI_SD_FREQ_KHZ` |
+| LCD SPI | 40 MHz | `EXAMPLE_LCD_PIXEL_CLOCK_HZ` |
+| 日志级别 | WARN（2），`ESP_LOGI` 被编译期删除 | `sdkconfig` |
+
+### V5 界面文案
+
+| 位置 | 内容 |
+|---|---|
+| 标题栏 | `AI监控｜语音` / `AI监控｜门铃` / `AI监控｜监控` |
+| 首页欢迎语 | `你好，我是AI监控` + 换行 + `唤醒词：小明同学，可以语音对话` |
+| 激活成功 | 与首页欢迎语一致 |
+| 门铃提示 | `有人按门铃` / `门铃再次按下`，退出模式后恢复欢迎语 |
+| 设备详情页（5 行） | 版本 / Flash 整片 8.0 MB / 当前 OTA 区 3.8 MB + 空闲 1.3 MB / PSRAM 总+空闲 / SD 总+空闲 |
+| 网页 | `AI 监控 · 局域网` |
+
+> 设备详情页中 `Flash` 是整片容量（`esp_flash_get_size`，8.0 MB）；`当前OTA区` = 当前运行槽（`ota_0`/`ota_1`）分区大小 − 固件镜像实际长度。镜像长度由镜像头与各段头/段长累加得到，只做少量小读，不在 UI 线程读整包。
+
+---
+
+## 版本记录
+
+| 版本 | 主要变化 |
+|---|---|
+| V1.x | 语音链路（唤醒/VAD/Opus/WebSocket/界面）、SD 卡、摄像头抓拍、网页浏览下载、OTA |
+| V2 | TCP 8080 高速通道、上位机批量传输、SD 目录统一到 `/sdcard/xiaozhi` |
+| V3 | 帧率重构：门铃 24 fps、监控录像 24 fps、采集/显示解耦（新增 `cam_disp` 任务）、LCD 40 MHz、SD 40 MHz、推流 15 fps + 2 帧缓冲、LED2 门铃指示由绿改白（满亮度） |
+| **V5（当前）** | 产品化改名与信息完善：App 名称 **AI小智 → AI监控**（标题栏/网页/配网页）；首页欢迎语改为「你好，我是AI监控 + 唤醒词：小明同学，可以语音对话」；设备详情页 Flash 行改为当前 OTA 槽大小/空闲余量；摄像头输出限速 30 fps；文件管理新增 `GET /api/list` JSON 目录与长按删除（`POST /api/delete`，目录递归删除其中全部文件与子目录，删到正在写的录像先停录、删完自动恢复） |
 
 ---
 
@@ -470,6 +567,9 @@ Android 工程位于 `xiaozhi-android-display/`，采用 MVVM + ViewBinding：
 
 相关文档与生态：
 
+- 本地 V5 项目介绍：`ai_xiaozhi/main/doc/项目介绍.md`
+- 本地整体规划：`ai_xiaozhi/main/doc/整体规划.md`
+- 本地 OTA 说明：`ai_xiaozhi/main/doc/OTA.md`
 - 小智开发文档：`https://xiaozhi.dev/docs/`
 - 小智文档站：`https://xiaozhi.me/docs`
 - ESP-IDF：`https://docs.espressif.com/projects/esp-idf/`
