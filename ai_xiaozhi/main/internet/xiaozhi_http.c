@@ -709,6 +709,138 @@ static esp_err_t api_list_handler(httpd_req_t *req)
     return err;
 }
 
+/* ---------------- 删除（App 长按删除文件/目录） ---------------- */
+
+/* 递归深度上限：卡上目录结构只有 2~3 层，8 层足够，同时挡住异常软链/脏目录 */
+#define HTTP_DELETE_MAX_DEPTH 8
+
+/* 递归删除：文件 unlink，目录先清空再 rmdir。
+ * 子路径全部放堆上（free 后立刻归还），避免在只有 4KB 栈的 httpd 任务里递归压栈。 */
+static void http_remove_tree(const char *full, int depth, int *deleted, int *failed)
+{
+    if (depth > HTTP_DELETE_MAX_DEPTH) {
+        (*failed)++;
+        return;
+    }
+
+    struct stat st;
+    if (stat(full, &st) != 0) {
+        (*failed)++;
+        return;
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(full) == 0) {
+            (*deleted)++;
+        } else {
+            ESP_LOGE(TAG, "unlink failed: %s", full);
+            (*failed)++;
+        }
+        return;
+    }
+
+    DIR *d = opendir(full);
+    if (d != NULL) {
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            size_t n = strlen(full) + strlen(ent->d_name) + 2;
+            char *child = (char *)malloc(n);
+            if (child == NULL) {
+                ESP_LOGE(TAG, "no mem for child path under %s", full);
+                (*failed)++;
+                continue;
+            }
+            snprintf(child, n, "%s/%s", full, ent->d_name);
+            http_remove_tree(child, depth + 1, deleted, failed);
+            free(child);
+        }
+        closedir(d);
+    }
+    if (rmdir(full) == 0) {
+        (*deleted)++;
+    } else {
+        ESP_LOGE(TAG, "rmdir failed: %s", full);
+        (*failed)++;
+    }
+}
+
+/* POST /api/delete?path=<相对 /sdcard 的路径>
+ *   path 是文件   -> 删除该文件
+ *   path 是目录   -> 连带其中所有文件与子目录一起删除（App 长按删除用）
+ * 返回 {"ok":true,"deleted":N,"failed":M}；有失败项时 HTTP 500（仍带 N/M 便于界面提示）。
+ * 如果目标里正好包含"正在写的录像文件"，先停录像再删，连续录像删完自动恢复——
+ * 否则 FATFS 里会留下悬空句柄，rmdir 失败、文件还会被继续写回来。 */
+static esp_err_t delete_handler(httpd_req_t *req)
+{
+    char query[256];
+    char raw[192];
+    char rel[192];
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "path", raw, sizeof(raw)) != ESP_OK || !http_url_decode(raw, rel, sizeof(rel)) ||
+        !http_path_ok(rel)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"error\":\"bad path\"}");
+    }
+
+    if (!xiaozhi_sdcard_ready()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"error\":\"sd not ready\"}");
+    }
+
+    char full[260];
+    http_full_path(full, sizeof(full), rel);
+
+    struct stat st;
+    if (stat(full, &st) != 0) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"error\":\"not found\"}");
+    }
+
+    bool resume_continuous = false;
+    xiaozhi_rec_status_t rec;
+    xiaozhi_recorder_get_status(&rec);
+    if (rec.file_open && rec.file[0] != '\0') {
+        size_t n = strlen(rel);
+        if (strncmp(rec.file, rel, n) == 0 && (rec.file[n] == '\0' || rec.file[n] == '/')) {
+            resume_continuous = rec.active && !rec.event;
+            ESP_LOGW(TAG, "delete %s touches open file %s, stop recording first", rel, rec.file);
+            xiaozhi_recorder_stop();
+        }
+    }
+
+    int deleted = 0;
+    int failed = 0;
+    http_remove_tree(full, 0, &deleted, &failed);
+
+    if (resume_continuous) {
+        esp_err_t rerr = xiaozhi_recorder_start_continuous();
+        if (rerr != ESP_OK) {
+            ESP_LOGW(TAG, "resume continuous record failed: %s", esp_err_to_name(rerr));
+        }
+    }
+
+    ESP_LOGI(TAG, "delete %s: %d removed, %d failed", rel, deleted, failed);
+
+    char body[96];
+    int n = snprintf(body, sizeof(body), "{\"ok\":%s,\"deleted\":%d,\"failed\":%d}",
+                     failed == 0 ? "true" : "false", deleted, failed);
+    if (n <= 0) {
+        n = 0;
+    }
+    httpd_resp_set_type(req, "application/json");
+    if (failed != 0) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+    }
+    return httpd_resp_send(req, body, (size_t)n);
+}
+
 /* ---------------- 文件下载 ---------------- */
 
 static esp_err_t download_handler(httpd_req_t *req)
@@ -1934,8 +2066,9 @@ esp_err_t xiaozhi_http_init(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = XIAOZHI_HTTP_PORT;
-    /* 原 10 个，新增 5 个 OTA 路由（list/apply/upload/status/reboot）+ /api/upload 后调到 18 */
-    config.max_uri_handlers = 18;
+    /* 原 10 个，新增 5 个 OTA 路由（list/apply/upload/status/reboot）+ /api/upload 后调到 18，
+     * 再加 POST /api/delete（App 长按删除文件/目录）后调到 19 */
+    config.max_uri_handlers = 19;
     config.max_open_sockets = XIAOZHI_HTTP_MAX_SOCKETS;
     config.lru_purge_enable = true;
     /* 对端异常断开时尽快让 send 失败，避免推流任务卡在发不出去的 socket 上占住名额 */
@@ -1970,6 +2103,8 @@ esp_err_t xiaozhi_http_init(void)
     static const httpd_uri_t uri_dl_head = {.uri = "/download", .method = HTTP_HEAD, .handler = download_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_status = {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_api_list = {.uri = "/api/list", .method = HTTP_GET, .handler = api_list_handler, .user_ctx = NULL};
+    /* POST /api/delete：删除文件；path 为目录时递归删除其中全部内容 */
+    static const httpd_uri_t uri_del = {.uri = "/api/delete", .method = HTTP_POST, .handler = delete_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_mode = {.uri = "/api/mode", .method = HTTP_GET, .handler = mode_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_stream = {.uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL};
     /* OTA（M7）：手机推送 + SD 卡包安装 */
@@ -1992,6 +2127,7 @@ esp_err_t xiaozhi_http_init(void)
     (void)httpd_register_uri_handler(s_server, &uri_dl_head);
     (void)httpd_register_uri_handler(s_server, &uri_status);
     (void)httpd_register_uri_handler(s_server, &uri_api_list);
+    (void)httpd_register_uri_handler(s_server, &uri_del);
     (void)httpd_register_uri_handler(s_server, &uri_mode);
     (void)httpd_register_uri_handler(s_server, &uri_stream);
     (void)httpd_register_uri_handler(s_server, &uri_ota_list);

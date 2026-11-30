@@ -18,6 +18,7 @@
  *     GET /api/status        状态 JSON（给网页/上位机轮询用）
  *     GET /api/mode?set=..   远程切模式（voice/doorbell/monitor/next，302 回首页）
  *     GET /api/list?dir=..   目录 JSON（给安卓 App 用，先目录后文件）
+ *     POST /api/delete?path=..  删除文件；path 为目录时递归删除其中全部文件与子目录
  *
  * 设计要点
  *   1. 视频帧**不再单独 grab 摄像头**：由 xiaozhi_camview 预览任务把同一帧 JPEG
