@@ -793,11 +793,15 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
 /* 停止清理                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/* 门铃事件录像状态灯：点亮/熄灭 LED2（监控模式连续录像不会走到这里的点亮分支） */
+/* 门铃事件录像状态灯：点亮/熄灭 LED2（监控模式连续录像不会走到这里的点亮分支）。
+ * 2026-11-30：绿色 → 白色满亮度（R/G/B 全 255）。 */
 static void rec_event_led(bool on)
 {
 #if XIAOZHI_REC_EVENT_LED
-    (void)xiaozhi_led_set(XIAOZHI_REC_EVENT_LED_INDEX, 0, on ? XIAOZHI_LED_BRIGHT_G : 0, 0);
+    (void)xiaozhi_led_set(XIAOZHI_REC_EVENT_LED_INDEX,
+                          on ? XIAOZHI_LED_EVENT_R : 0,
+                          on ? XIAOZHI_LED_EVENT_G : 0,
+                          on ? XIAOZHI_LED_EVENT_B : 0);
 #else
     (void)on;
 #endif

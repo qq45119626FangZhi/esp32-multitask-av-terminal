@@ -62,7 +62,8 @@
 #define XIAOZHI_REC_SYNC_MS             3000
 
 /* 门铃事件录像的状态灯（需求 2026-11-30）：
- *   开始录制点亮 LED2，录完（20 s）熄灭；再次按铃重新点亮；切模式立刻熄灭。
+ *   开始录制点亮 LED2（白色满亮度，颜色宏见 xiaozhi_led.h 的 XIAOZHI_LED_EVENT_*），
+ *   录完（20 s）熄灭；再次按铃重新点亮；切模式立刻熄灭。
  * 监控模式的连续录像不点灯。0 = 关闭该功能。 */
 #define XIAOZHI_REC_EVENT_LED           1
 #define XIAOZHI_REC_EVENT_LED_INDEX     0 /* 0 = LED2（靠近 DIN 的第一颗） */
