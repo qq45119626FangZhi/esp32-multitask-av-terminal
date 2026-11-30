@@ -72,7 +72,7 @@ static bool s_ota_visible = false;
 
 /* 设备详情页（4 行：版本 / Flash / PSRAM / SD） */
 static lv_obj_t *s_detail_panel = NULL;
-static lv_obj_t *s_detail_val[4] = {NULL, NULL, NULL, NULL};
+static lv_obj_t *s_detail_val[5] = {NULL, NULL, NULL, NULL, NULL}; /* 行数见 XIAOZHI_LVGL_DETAIL_ROWS */
 static bool s_detail_open = false;
 static char s_fw_version[16] = "V--"; /* 由 xiaozhi_lvgl_set_version() 写入 */
 
@@ -529,10 +529,10 @@ void xiaozhi_lvgl_show_init(void)
 
 /* -------------------------------------------------------------------------- */
 /* 设备详情页（SW2 双击打开/关闭，模态，永远最上层）                             */
-/*   4 行：版本 / Flash / PSRAM / SD；内容每次打开时重新采集。                    */
+/*   5 行：版本 / Flash(整片) / 当前OTA区(槽大小+空闲) / PSRAM / SD；每次打开重新采集 */
 /* -------------------------------------------------------------------------- */
 #define XIAOZHI_LVGL_DETAIL_W         280
-#define XIAOZHI_LVGL_DETAIL_H         150
+#define XIAOZHI_LVGL_DETAIL_H         174
 #define XIAOZHI_LVGL_DETAIL_BG        0x181818
 #define XIAOZHI_LVGL_DETAIL_BORDER    0x4A4A4A
 #define XIAOZHI_LVGL_DETAIL_FG        0xFFFFFF
@@ -540,9 +540,10 @@ void xiaozhi_lvgl_show_init(void)
 #define XIAOZHI_LVGL_DETAIL_PAD       10
 #define XIAOZHI_LVGL_DETAIL_ROW_Y0    26
 #define XIAOZHI_LVGL_DETAIL_ROW_H     24
-#define XIAOZHI_LVGL_DETAIL_LABEL_W   56
+#define XIAOZHI_LVGL_DETAIL_LABEL_W   84
+#define XIAOZHI_LVGL_DETAIL_ROWS      5
 
-static const char *const s_detail_name[4] = {"版本", "Flash", "PSRAM", "SD"};
+static const char *const s_detail_name[XIAOZHI_LVGL_DETAIL_ROWS] = {"版本", "Flash", "当前OTA区", "PSRAM", "SD"};
 
 /* 字节数 → "x.x MB" / "x.x GB"（整数 tenths 计算，避免浮点 printf 触发
  * -Wformat-truncation 告警——本项目按错误处理） */
@@ -622,8 +623,8 @@ static void xiaozhi_lvgl_detail_create(void)
     lv_label_set_text(hint, "SW2双击关闭");
     lv_obj_align(hint, LV_ALIGN_TOP_RIGHT, 0, 0);
 
-    /* 4 行：左侧字段名、右侧数值（数值右对齐，宽度固定不换行） */
-    for (int i = 0; i < 4; i++) {
+    /* 5 行：左侧字段名、右侧数值（数值右对齐，宽度固定不换行） */
+    for (int i = 0; i < XIAOZHI_LVGL_DETAIL_ROWS; i++) {
         lv_obj_t *name = lv_label_create(s_detail_panel);
         lv_obj_set_style_text_font(name, &font_puhui_14_1, 0);
         lv_obj_set_style_text_color(name, lv_color_hex(XIAOZHI_LVGL_DETAIL_SUB), 0);
@@ -678,7 +679,7 @@ static bool xiaozhi_lvgl_app_slot_usage(uint64_t *out_total, uint64_t *out_free)
     return true;
 }
 
-/* 采集并刷新 4 行数值（调用前须已持 LVGL 锁） */
+/* 采集并刷新 5 行数值（调用前须已持 LVGL 锁） */
 static void xiaozhi_lvgl_detail_refresh(void)
 {
     char buf[96];
@@ -688,50 +689,61 @@ static void xiaozhi_lvgl_detail_refresh(void)
         lv_label_set_text(s_detail_val[0], s_fw_version);
     }
 
-    /* 2) Flash：当前 OTA 槽的分区大小 / 空闲余量（分区大小 - 固件实际镜像长度）
-     *    只读镜像头与各段头（几次几字节的小读），不读整包，UI 线程不会卡 */
+    /* 2) Flash：整片容量（8.0 MB，含 bootloader/分区表/两个 OTA 槽与 data 分区） */
     if (s_detail_val[1] != NULL) {
+        uint32_t flash_size = 0;
+        if (esp_flash_get_size(NULL, &flash_size) != ESP_OK || flash_size == 0U) {
+            lv_label_set_text(s_detail_val[1], "未知");
+        } else {
+            xiaozhi_lvgl_detail_fmt_size((uint64_t)flash_size, buf, sizeof(buf));
+            lv_label_set_text(s_detail_val[1], buf);
+        }
+    }
+
+    /* 3) 当前 OTA 区：槽大小 / 空闲余量（槽大小 - 固件实际镜像长度）。
+     *    只读镜像头与各段头（几次几字节的小读），不读整包，UI 线程不会卡 */
+    if (s_detail_val[2] != NULL) {
         uint64_t part_size = 0;
         uint64_t part_free = 0;
         if (!xiaozhi_lvgl_app_slot_usage(&part_size, &part_free)) {
-            lv_label_set_text(s_detail_val[1], "未知");
+            lv_label_set_text(s_detail_val[2], "未知");
         } else {
             char t[24];
             char f[24];
             xiaozhi_lvgl_detail_fmt_size(part_size, t, sizeof(t));
             xiaozhi_lvgl_detail_fmt_size(part_free, f, sizeof(f));
             xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
-            lv_label_set_text(s_detail_val[1], buf);
+            lv_label_set_text(s_detail_val[2], buf);
         }
     }
 
-    /* 3) PSRAM：总容量 / 当前空闲 */
-    if (s_detail_val[2] != NULL) {
+    /* 4) PSRAM：总容量 / 当前空闲 */
+    if (s_detail_val[3] != NULL) {
         size_t ps_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
         size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
         if (ps_total == 0U) {
-            lv_label_set_text(s_detail_val[2], "无");
+            lv_label_set_text(s_detail_val[3], "无");
         } else {
             char t[24];
             char f[24];
             xiaozhi_lvgl_detail_fmt_size((uint64_t)ps_total, t, sizeof(t));
             xiaozhi_lvgl_detail_fmt_size((uint64_t)ps_free, f, sizeof(f));
             xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
-            lv_label_set_text(s_detail_val[2], buf);
+            lv_label_set_text(s_detail_val[3], buf);
         }
     }
 
-    /* 4) SD 卡：容量 / 空闲（用缓存值，避免在 UI 线程里阻塞 FATFS） */
-    if (s_detail_val[3] != NULL) {
+    /* 5) SD 卡：容量 / 空闲（用缓存值，避免在 UI 线程里阻塞 FATFS） */
+    if (s_detail_val[4] != NULL) {
         if (!xiaozhi_sdcard_cache_ready()) {
-            lv_label_set_text(s_detail_val[3], "未挂载");
+            lv_label_set_text(s_detail_val[4], "未挂载");
         } else {
             char t[24];
             char f[24];
             xiaozhi_lvgl_detail_fmt_size(xiaozhi_sdcard_total_bytes_cached(), t, sizeof(t));
             xiaozhi_lvgl_detail_fmt_size(xiaozhi_sdcard_free_bytes_cached(), f, sizeof(f));
             xiaozhi_lvgl_detail_join(buf, sizeof(buf), t, " / 空闲 ", f);
-            lv_label_set_text(s_detail_val[3], buf);
+            lv_label_set_text(s_detail_val[4], buf);
         }
     }
 }
