@@ -4,7 +4,7 @@ ESP32-S3 多任务音视频终端，集 **AI 语音聊天、门铃、视频监�
 
 - 下位机：`ai_xiaozhi/`，基于 ESP-IDF 5.3.4 + FreeRTOS，负责音频采集/播放、语音识别、云端对话、摄像头预览、录像、配网、本地 HTTP 服务和 OTA。
 - 上位机：`xiaozhi-android-display/`，Android App 负责扫描二维码配网、切换工作模式、查看实时 MJPEG 预览、浏览 SD 卡文件以及发起 OTA 升级。
-- 项目参考了小智（虾哥）开源生态：`https://xiaozhi.dev/docs/`、`https://xiaozhi.me/docs`。
+- 项目语音功能参考了小智（虾哥）开源生态：`https://xiaozhi.dev/docs/`、`https://xiaozhi.me/docs`。对话服务器用的虾哥提供的开源生态
 
 ---
 
