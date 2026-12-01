@@ -72,37 +72,12 @@ void xiaozhi_lcd_init(void)
   // Initialize the LCD configuration
   ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io_handle, &panel_config, &panel_handle));
 
-  // Turn off backlight to avoid unpredictable display on the LCD screen while initializing
-  // the LCD panel driver. (Different LCD screens may need different levels)
   ESP_ERROR_CHECK(gpio_set_level(EXAMPLE_PIN_NUM_BK_LIGHT, EXAMPLE_LCD_BK_LIGHT_OFF_LEVEL));
-
-  // Reset the display
   ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
-
-  // Initialize LCD panel
   ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
-
-  // Turn on the screen
   ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
-
-  // ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_handle, true));
-
-  // Swap x and y axis (Different LCD screens may need different options)
   ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel_handle, true));
-
-  // Turn on backlight (Different LCD screens may need different levels)
   ESP_ERROR_CHECK(gpio_set_level(EXAMPLE_PIN_NUM_BK_LIGHT, EXAMPLE_LCD_BK_LIGHT_ON_LEVEL));
-
-  // Initialize the effect displayed
-  // ESP_ERROR_CHECK(pretty_effect_init());
-
-  // Allocate memory for the pixel buffers
-  // for (int i = 0; i < 2; i++)
-  // {
-  //   s_lines[i] = heap_caps_malloc(EXAMPLE_LCD_H_RES * PARALLEL_LINES * sizeof(uint16_t), MALLOC_CAP_DMA);
-  //   assert(s_lines[i] != NULL);
-  // }
-
   esp_lcd_panel_mirror(panel_handle, true, false);
 }
 
@@ -115,19 +90,11 @@ void xiaozhi_lcd_show(uint8_t *pixels)
   size_t cpy_size = EXAMPLE_LCD_H_RES * PARALLEL_LINES * sizeof(uint16_t);
   for (int y = 0; y < EXAMPLE_LCD_V_RES; y += PARALLEL_LINES)
   {
-    // Calculate a line
-    // pretty_effect_calc_lines(s_lines[calc_line], y, frame, PARALLEL_LINES);
-    // 一次计算16行的字节数据存入至缓冲区
     memcpy(s_lines[sending_line], pixels, cpy_size);
     pixels += cpy_size;
 
     sending_line = calc_line;
     calc_line = !calc_line;
-    // Send the calculated data
     esp_lcd_panel_draw_bitmap(panel_handle, 0, y, 0 + EXAMPLE_LCD_H_RES, y + PARALLEL_LINES, s_lines[sending_line]);
   }
 }
-
-/* 说明（2026-11-14 OTA 瘦身）：原 xiaozhi_lcd_show_image() 及 EMBED_FILES image.jpg
- * 全项目无调用点，已删除以节省约 43.7 KB flash（OTA 双槽空间紧张）。
- * 如后续需要"上电先显示一张开机图"，重新加回函数与 EMBED_FILES 即可。 */

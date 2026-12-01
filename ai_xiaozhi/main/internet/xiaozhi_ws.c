@@ -42,15 +42,7 @@ void xiaozhi_ws_init(void)
     esp_websocket_client_append_header(ws_client, "Device-Id", mac_str);
     esp_websocket_client_append_header(ws_client, "Client-Id", uuid_str);
 
-    // 注册回调
     esp_websocket_register_events(ws_client, WEBSOCKET_EVENT_ANY, websocket_event_handler, NULL);
-
-    // 发请求，建立连接
-    // esp_websocket_client_start(ws_client);
-    // vTaskDelay(5000 / portTICK_PERIOD_MS);
-    // xiaozhi_ws_send_hello();
-    // vTaskDelay(5000 / portTICK_PERIOD_MS);
-    // xiaozhi_ws_send_wkup_word();
 }
 
 static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
@@ -58,48 +50,33 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
         case WEBSOCKET_EVENT_BEGIN:
-            ESP_LOGI(TAG, "WEBSOCKET_EVENT_BEGIN");
             break;
         case WEBSOCKET_EVENT_CONNECTED:
-            ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED");
-            // ! 主动修改连接成功的标志位
             xEventGroupSetBits(xiaozhi_handle.ws_event_group, WS_CONNECTED_BIT);
             break;
         case WEBSOCKET_EVENT_DISCONNECTED:
-            ESP_LOGI(TAG, "WEBSOCKET_EVENT_DISCONNECTED");
             xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
             xiaozhi_handle.is_wakeup = false;
             break;
         case WEBSOCKET_EVENT_DATA:
-            // ESP_LOGI(TAG, "WEBSOCKET_EVENT_DATA");
-            // ESP_LOGI(TAG, "Received opcode=%d", data->op_code);
-            // 判断是文本帧数据
             if (data->op_code == WS_TRANSPORT_OPCODES_TEXT) {
-                ESP_LOGI(TAG, "Received text data, data: %.*s", data->data_len, data->data_ptr);
                 if (xiaozhi_handle.process_text_frame != NULL) {
                     xiaozhi_handle.process_text_frame(data->data_ptr);
                 }
-            }
-            // 判断是二进制数据帧数据
-            if (data->op_code == WS_TRANSPORT_OPCODES_BINARY) {
-                //ESP_LOGI(TAG, "Received bin data len=%d", data->data_len);
+            } else if (data->op_code == WS_TRANSPORT_OPCODES_BINARY) {
                 if (xiaozhi_handle.process_binary_audio_frame != NULL) {
                     xiaozhi_handle.process_binary_audio_frame(data->data_ptr, data->data_len);
                 }
-            }
-            if (data->op_code == WS_TRANSPORT_OPCODES_CLOSE) {
-                ESP_LOGI(TAG, "Received bin data len=%d", data->data_len);
+            } else if (data->op_code == WS_TRANSPORT_OPCODES_CLOSE) {
                 xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
                 xiaozhi_handle.is_wakeup = false;
             }
             break;
         case WEBSOCKET_EVENT_ERROR:
-            ESP_LOGI(TAG, "WEBSOCKET_EVENT_ERROR");
             xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
             xiaozhi_handle.is_wakeup = false;
             break;
         case WEBSOCKET_EVENT_FINISH:
-            ESP_LOGI(TAG, "WEBSOCKET_EVENT_FINISH");
             xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
             xiaozhi_handle.is_wakeup = false;
             break;
@@ -149,7 +126,6 @@ bool xiaozhi_ws_connect_sync(void)
 /* 发送开始监听的功能函数 */
 void xiaozhi_ws_send_start_listening(void)
 {
-    // char *start_listening = "{\"type\":\"listen\",\"state\":\"start\",\"mode\":\"manual\"}";
     char *start_listening = "{\"type\":\"listen\",\"state\":\"start\",\"mode\":\"manual\"}";
     xiaozhi_ws_send_text(start_listening, strlen(start_listening));
 }
@@ -170,7 +146,6 @@ void xiaozhi_ws_send_abort(void)
 
 void xiaozhi_ws_send_iot_desc(void)
 {
-  ESP_LOGI(TAG, "send iot desc, len=%d", (int)strlen(iot_desc_json_str));
   xiaozhi_ws_send_text(iot_desc_json_str, strlen(iot_desc_json_str));
 }
 
@@ -188,7 +163,6 @@ void xiaozhi_ws_send_iot_mode_state(const char *mode_name)
     }
     // 未连接时直接跳过，避免 send_text 阻塞
     if (!esp_websocket_client_is_connected(ws_client)) {
-        ESP_LOGI(TAG, "ws not connected, skip mode state: %s", mode_name);
         return;
     }
 
@@ -211,7 +185,6 @@ void xiaozhi_ws_send_doorbell_event(const char *event_id, bool recording)
     }
     // 未连接时直接跳过，避免 send_text 阻塞
     if (!esp_websocket_client_is_connected(ws_client)) {
-        ESP_LOGI(TAG, "ws not connected, skip doorbell event: %s", event_id);
         return;
     }
 

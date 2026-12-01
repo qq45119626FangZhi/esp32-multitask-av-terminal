@@ -41,9 +41,6 @@
 #define XIAOZHI_DOORBELL_FADE_MS     8   /* 淡入淡出，避免起落爆音 */
 #define XIAOZHI_DOORBELL_AMPLITUDE   9000
 
-/* 门铃事件日志（与 SD 模块的目录约定一致；log 目录不参与循环覆盖，不会被自动清理） */
-#define XIAOZHI_DOORBELL_LOG_PATH XIAOZHI_SD_LOG_DIR "/event.csv"
-
 /* 界面提示文案 */
 #define XIAOZHI_DOORBELL_TEXT_FIRST  "有人按门铃"
 #define XIAOZHI_DOORBELL_TEXT_REPEAT "门铃再次按下"
@@ -225,44 +222,6 @@ static void xiaozhi_doorbell_record_stop(void)
 }
 
 /* -------------------------------------------------------------------------- */
-/* 事件日志（SD /LOG/event.csv，追加写；SD 未挂载则跳过）                       */
-/* -------------------------------------------------------------------------- */
-
-static void xiaozhi_doorbell_log_csv(const char *event_id, bool repeat, bool recording)
-{
-#if XIAOZHI_DOORBELL_LOG_ENABLE
-    if (!xiaozhi_sdcard_ready()) {
-        ESP_LOGW(TAG, "SD not ready, skip event log");
-        return;
-    }
-
-    struct tm tm_now;
-    char ts[32];
-    if (xiaozhi_doorbell_time_synced(&tm_now)) {
-        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
-    } else {
-        snprintf(ts, sizeof(ts), "boot_%lu_ms", (unsigned long)(esp_timer_get_time() / 1000));
-    }
-
-    bool need_header = (access(XIAOZHI_DOORBELL_LOG_PATH, F_OK) != 0);
-    FILE *fp = fopen(XIAOZHI_DOORBELL_LOG_PATH, "a");
-    if (fp == NULL) {
-        ESP_LOGW(TAG, "open %s failed", XIAOZHI_DOORBELL_LOG_PATH);
-        return;
-    }
-    if (need_header) {
-        fprintf(fp, "time,event,id,repeat,record\n");
-    }
-    fprintf(fp, "%s,doorbell,%s,%d,%s\n", ts, event_id, repeat ? 1 : 0, recording ? "started" : "skipped");
-    fclose(fp); /* 事件日志量很小，每次关闭即 flush，掉电不丢行 */
-#else
-    (void)event_id;
-    (void)repeat;
-    (void)recording;
-#endif
-}
-
-/* -------------------------------------------------------------------------- */
 /* 事件处理（门铃任务上下文，串行执行）                                         */
 /* -------------------------------------------------------------------------- */
 
@@ -301,7 +260,6 @@ static void xiaozhi_doorbell_handle(xiaozhi_mode_src_t src, bool repeat)
 #endif
 
     /* 5. 本地事件日志 */
-    xiaozhi_doorbell_log_csv(event_id, repeat, s_recording);
 
     ESP_LOGI(TAG, "event handled: id=%s record=%s", event_id, s_recording ? "on" : "off");
 }
@@ -427,9 +385,8 @@ void xiaozhi_doorbell_init(void)
         return;
     }
 
-    ESP_LOGI(TAG, "init ok: ring=%d vad_gate=%d ws_notify=%d sd_log=%d record=%d ms", XIAOZHI_DOORBELL_RING_ENABLE,
-             XIAOZHI_DOORBELL_RING_VAD_GATE, XIAOZHI_DOORBELL_WS_NOTIFY, XIAOZHI_DOORBELL_LOG_ENABLE,
-             XIAOZHI_DOORBELL_RECORD_MS);
+    ESP_LOGI(TAG, "init ok: ring=%d vad_gate=%d ws_notify=%d record=%d ms", XIAOZHI_DOORBELL_RING_ENABLE,
+             XIAOZHI_DOORBELL_RING_VAD_GATE, XIAOZHI_DOORBELL_WS_NOTIFY, XIAOZHI_DOORBELL_RECORD_MS);
 }
 
 esp_err_t xiaozhi_doorbell_set_recorder(const xiaozhi_doorbell_recorder_t *recorder)

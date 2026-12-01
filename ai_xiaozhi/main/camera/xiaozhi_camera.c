@@ -27,14 +27,6 @@ static uint32_t s_snapshot_seq = 0;
 
 static pixformat_t xiaozhi_camera_pixformat(xiaozhi_cam_format_t fmt) { return (fmt == XIAOZHI_CAM_FMT_RGB565) ? PIXFORMAT_RGB565 : PIXFORMAT_JPEG; }
 
-/* 打印内部 SRAM / PSRAM 水位：内部 RAM 决定相机能否初始化，排查内存问题时先看这一行 */
-static void xiaozhi_camera_log_heap(const char *when)
-{
-    ESP_LOGI(TAG, "%s: internal free=%u KB, largest=%u B, min=%u KB | psram free=%u KB, largest=%u B", when, (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-}
-
 /* 按指定模式初始化相机。
  * esp_camera_set_psram_mode() 在"相机尚未初始化"时只置位标志并返回 ESP_ERR_INVALID_STATE，
  * 这里正是初始化前的用法，返回值忽略（若相机已初始化，它会做一次完整 reconfigure）。 */
@@ -82,7 +74,6 @@ static esp_err_t xiaozhi_camera_start(xiaozhi_cam_format_t fmt)
     cfg.jpeg_buffer_size = 0; /* 0 = 使用默认大小 */
 
     /* 选 DMA 缓冲位置：内部 DMA 需要 16KB 连续内部 RAM，监控模式进来时往往已经不够 */
-    xiaozhi_camera_log_heap("before init");
     if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 4096) {
         /* 驱动建 cam_task 时用的是 FreeRTOS 栈（内部 RAM 专属）且不检查返回值，
          * 内部连续块不足会表现为"初始化成功但一直 grab failed" */
@@ -90,21 +81,16 @@ static esp_err_t xiaozhi_camera_start(xiaozhi_cam_format_t fmt)
     }
 #if XIAOZHI_CAM_DMA_MODE == 1
     bool psram_dma = true;
-    ESP_LOGI(TAG, "dma: forced PSRAM");
 #elif XIAOZHI_CAM_DMA_MODE == 2
     bool psram_dma = false;
-    ESP_LOGI(TAG, "dma: forced internal");
 #else
-    size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    bool psram_dma = (internal_largest < XIAOZHI_CAM_INTERNAL_DMA_MIN);
-    ESP_LOGI(TAG, "dma: auto -> %s (internal largest block %u B, need %u B)", psram_dma ? "PSRAM" : "internal", (unsigned)internal_largest, (unsigned)XIAOZHI_CAM_INTERNAL_DMA_MIN);
+    bool psram_dma = (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < XIAOZHI_CAM_INTERNAL_DMA_MIN);
 #endif
 
     esp_err_t err = xiaozhi_camera_init_once(&cfg, psram_dma);
     if (err != ESP_OK) {
         /* 内部 DMA 因内存不足失败时改 PSRAM DMA，或反之，各重试一次 */
         ESP_LOGW(TAG, "init failed with %s DMA (%s), retry with %s DMA", psram_dma ? "PSRAM" : "internal", esp_err_to_name(err), psram_dma ? "internal" : "PSRAM");
-        xiaozhi_camera_log_heap("before retry");
         err = xiaozhi_camera_init_once(&cfg, !psram_dma);
         if (err == ESP_OK) {
             psram_dma = !psram_dma;
@@ -122,12 +108,8 @@ static esp_err_t xiaozhi_camera_start(xiaozhi_cam_format_t fmt)
         sensor->set_contrast(sensor, 0);
         sensor->set_saturation(sensor, 0);
         sensor->set_special_effect(sensor, 0);
-        ESP_LOGI(TAG, "sensor id: PID=0x%02x VER=0x%02x MIDH=0x%02x MIDL=0x%02x", sensor->id.PID, sensor->id.VER, sensor->id.MIDH, sensor->id.MIDL);
     }
 
-    ESP_LOGI(TAG, "camera ready: QVGA %s, fb=%d, xclk=%d MHz, sccb=I2C%d(shared with ES8311), dma=%s", (fmt == XIAOZHI_CAM_FMT_RGB565) ? "RGB565" : "JPEG", (int)cfg.fb_count,
-             XIAOZHI_CAM_XCLK_HZ / 1000000, XIAOZHI_CAM_SCCB_I2C_PORT, esp_camera_get_psram_mode() ? "PSRAM" : "internal");
-    xiaozhi_camera_log_heap("after init");
     return ESP_OK;
 }
 
@@ -165,7 +147,6 @@ esp_err_t xiaozhi_camera_init(xiaozhi_cam_format_t fmt)
     if (ret == ESP_OK) {
         s_inited = true;
         s_fmt = fmt;
-        ESP_LOGI(TAG, "psram free after init: %u KB", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     }
 
     xiaozhi_camera_unlock();
@@ -190,8 +171,6 @@ esp_err_t xiaozhi_camera_set_format(xiaozhi_cam_format_t fmt)
         xiaozhi_camera_unlock();
         return ESP_OK;
     }
-
-    ESP_LOGI(TAG, "switch format: %s -> %s", (s_fmt == XIAOZHI_CAM_FMT_RGB565) ? "RGB565" : "JPEG", (fmt == XIAOZHI_CAM_FMT_RGB565) ? "RGB565" : "JPEG");
 
     /* 先置未就绪，避免预览任务在 deinit 与重新 init 之间取帧 */
     s_inited = false;
@@ -218,7 +197,6 @@ esp_err_t xiaozhi_camera_deinit(void)
     }
     ret = esp_camera_deinit();
     s_inited = false;
-    ESP_LOGI(TAG, "camera deinit (%s)", esp_err_to_name(ret));
     xiaozhi_camera_unlock();
     return ret;
 }
@@ -340,27 +318,6 @@ esp_err_t xiaozhi_camera_snapshot(const char *tag)
     return ret;
 }
 
-int xiaozhi_camera_boot_snapshots(int count)
-{
-    if (count <= 0) {
-        return 0;
-    }
-    if (!s_inited) {
-        ESP_LOGW(TAG, "boot snapshots skipped: camera not ready");
-        return 0;
-    }
-
-    int ok = 0;
-    for (int i = 0; i < count; i++) {
-        if (xiaozhi_camera_snapshot("SNAP") == ESP_OK) {
-            ok++;
-        }
-        vTaskDelay(pdMS_TO_TICKS(200));
-    }
-    ESP_LOGI(TAG, "boot snapshots: %d/%d saved to SD", ok, count);
-    return ok;
-}
-
 #else /* XIAOZHI_CAM_ENABLE == 0：全部空实现，不占用 DVP/PSRAM */
 
 esp_err_t xiaozhi_camera_init(xiaozhi_cam_format_t fmt)
@@ -383,10 +340,4 @@ esp_err_t xiaozhi_camera_snapshot(const char *tag)
     (void)tag;
     return ESP_ERR_NOT_SUPPORTED;
 }
-int xiaozhi_camera_boot_snapshots(int count)
-{
-    (void)count;
-    return 0;
-}
-
 #endif /* XIAOZHI_CAM_ENABLE */

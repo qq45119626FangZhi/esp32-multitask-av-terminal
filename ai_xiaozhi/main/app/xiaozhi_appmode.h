@@ -9,7 +9,7 @@
  *   1. 三个模式互斥：同一时刻只有一个模式处于 active 状态；
  *   2. 切换入口：
  *        - 按键：SW2 单击           -> 循环切换下一个模式
- *                SW3 单击           -> 显示/隐藏底部推流地址（宏置 1 可改回切模式）
+ *                SW3 单击           -> 显示/隐藏底部推流地址
  *                SW2 长按           -> 门铃触发（切到门铃模式）
  *        - 语音：小智 IoT 指令 Mode.SetMode（见 vol_iot_desc/iot_desc.json）
  *   3. 本模块只做“仲裁 + 生命周期串联”，具体业务（摄像头/SD/录像）由各模块
@@ -20,8 +20,8 @@
 /* 设备工作模式 */
 typedef enum {
     XIAOZHI_MODE_VOICE = 0, /* 语音模式（上电默认）：小智语音聊天 */
-    XIAOZHI_MODE_DOORBELL,  /* 门铃模式：预览 + 响铃 + 事件录像（待实现） */
-    XIAOZHI_MODE_MONITOR,   /* 监控模式：低帧率连续录像 + 远程查看（待实现） */
+    XIAOZHI_MODE_DOORBELL,  /* 门铃模式：预览 + 响铃 + 事件录像 */
+    XIAOZHI_MODE_MONITOR,   /* 监控模式：低帧率连续录像 + 远程查看 */
     XIAOZHI_MODE_MAX,
 } xiaozhi_mode_t;
 
@@ -31,7 +31,6 @@ typedef enum {
     XIAOZHI_MODE_SRC_BUTTON,   /* 板载按键 */
     XIAOZHI_MODE_SRC_VOICE,    /* 语音口令（云端 iot 指令） */
     XIAOZHI_MODE_SRC_REMOTE,   /* 预留：网络/上位机指令 */
-    XIAOZHI_MODE_SRC_TIMEOUT,  /* 预留：业务结束或超时自动返回 */
 } xiaozhi_mode_src_t;
 
 /* 各模式可注册的生命周期钩子（均在 appmode 任务上下文中串行执行，不要做长时间阻塞） */
@@ -47,13 +46,8 @@ typedef struct {
 
 /* ---------------- 编译期开关（默认全部保持“现有行为不变”） ---------------- */
 
-/* 语音链路门控：1 = 在监控模式下屏蔽语音唤醒；0 = 不门控（默认，行为与现状一致） */
-#define XIAOZHI_APPMODE_VOICE_GATE          0
 /* SW2 单击切换模式 */
 #define XIAOZHI_APPMODE_SW2_SINGLE_SWITCH   1
-/* SW3 单击：0 = 显示/隐藏屏幕底部的推流地址（默认）；
- *           1 = 恢复为“切换模式”（语音 -> 门铃 -> 监控 -> 语音） */
-#define XIAOZHI_APPMODE_SW3_SINGLE_SWITCH   0
 /* SW2 长按触发门铃（同时切到门铃模式） */
 #define XIAOZHI_APPMODE_SW2_LONG_DOORBELL   1
 /* SW2 双击：打开/关闭“设备详情页”（版本 / Flash / PSRAM / SD） */
@@ -99,5 +93,5 @@ bool xiaozhi_appmode_voice_text(const char *text);
 /* 界面就绪后刷新一次标题（LVGL 初始化完成后调用） */
 void xiaozhi_appmode_refresh_ui(void);
 
-/* 语音链路是否允许工作（XIAOZHI_APPMODE_VOICE_GATE=0 时恒为 true） */
+/* 语音链路是否允许工作（当前恒为 true，保留接口供扩展） */
 bool xiaozhi_appmode_voice_enabled(void);

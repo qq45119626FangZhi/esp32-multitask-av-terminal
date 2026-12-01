@@ -52,9 +52,6 @@
 /* 栈与优先级统一见 xiaozhi_common.h 的 xiaozhi_task_stack_t / xiaozhi_task_prio_t */
 #define XIAOZHI_SD_TASK_CORE  0 /* 语音链路占满 core1，守护任务放 core0 */
 
-#define XIAOZHI_SD_SELFTEST_BYTES (512 * 1024)
-#define XIAOZHI_SD_SELFTEST_CHUNK 4096
-
 /* 目录树宏统一在 xiaozhi_sdcard.h（XIAOZHI_SD_ROOT_DIR / RECORD_DIR / DOOR_DIR ...） */
 
 /* 目录/文件名缓冲 */
@@ -531,75 +528,6 @@ esp_err_t xiaozhi_sdcard_reclaim(uint64_t keep_free_bytes)
 }
 
 /* -------------------------------------------------------------------------- */
-/* 写速自检                                                                    */
-/* -------------------------------------------------------------------------- */
-
-esp_err_t xiaozhi_sdcard_selftest(void)
-{
-    if (!s_mounted) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    /* 写速自检缓冲放 PSRAM（512KB 级别，不能占内部 RAM） */
-    char *buf = (char *)heap_caps_malloc(XIAOZHI_SD_SELFTEST_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (buf == NULL) {
-        buf = (char *)malloc(XIAOZHI_SD_SELFTEST_BYTES);
-    }
-    if (buf == NULL) {
-        ESP_LOGW(TAG, "selftest: no memory for %d bytes", XIAOZHI_SD_SELFTEST_BYTES);
-        return ESP_ERR_NO_MEM;
-    }
-    memset(buf, 0xA5, XIAOZHI_SD_SELFTEST_BYTES);
-
-    char path[XIAOZHI_SD_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/.sdtest.bin", XIAOZHI_SD_MOUNT_POINT);
-
-    esp_err_t ret = ESP_OK;
-    FILE *fp = fopen(path, "wb");
-    if (fp == NULL) {
-        ESP_LOGE(TAG, "selftest: open %s failed (errno=%d)", path, errno);
-        free(buf);
-        return ESP_FAIL;
-    }
-
-    int64_t t0 = esp_timer_get_time();
-    size_t written = 0;
-    while (written < XIAOZHI_SD_SELFTEST_BYTES) {
-        size_t n = fwrite(buf + written, 1, XIAOZHI_SD_SELFTEST_CHUNK, fp);
-        if (n != XIAOZHI_SD_SELFTEST_CHUNK) {
-            ESP_LOGE(TAG, "selftest: write failed at %u (errno=%d)", (unsigned)written, errno);
-            ret = ESP_FAIL;
-            break;
-        }
-        written += n;
-    }
-    fclose(fp); /* 包含 flush，真正落盘时间算在速率里 */
-    int64_t t1 = esp_timer_get_time();
-
-    if (ret == ESP_OK) {
-        int64_t us = t1 - t0;
-        if (us <= 0) {
-            us = 1;
-        }
-        uint32_t kbps = (uint32_t)(((uint64_t)written * 1000ULL) / (uint64_t)us);
-        /* 定点整数代替 %.2f：CONFIG_NEWLIB_NANO_FORMAT 不支持浮点格式化 */
-        uint32_t mbps_x100 = (uint32_t)(((uint64_t)kbps * 100ULL) / 1024ULL);
-        ESP_LOGI(TAG, "write test: %u KB in %u ms => %u KB/s (%u.%02u MB/s)", (unsigned)(written / 1024),
-                 (unsigned)(us / 1000), (unsigned)kbps, (unsigned)(mbps_x100 / 100U),
-                 (unsigned)(mbps_x100 % 100U));
-        if (kbps < 800) {
-            ESP_LOGW(TAG, "write speed below 800 KB/s baseline, card may be slow or bus unstable");
-        }
-    }
-
-    if (remove(path) != 0) {
-        ESP_LOGW(TAG, "selftest: remove %s failed (errno=%d)", path, errno);
-    }
-    free(buf);
-    return ret;
-}
-
-/* -------------------------------------------------------------------------- */
 /* 守护任务：拔卡检测 + 自动重挂载                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -669,12 +597,6 @@ esp_err_t xiaozhi_sdcard_init(void)
 #if XIAOZHI_SD_AUTO_MOUNT
     err = xiaozhi_sdcard_mount(); /* 失败不阻塞启动，守护任务会继续重试 */
 
-#if XIAOZHI_SD_SPEED_TEST
-    if (err == ESP_OK) {
-        xiaozhi_sdcard_selftest();
-    }
-#endif
-
     /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM）。
      * 本任务仅做 SDMMC/FATFS 查询与挂载，不碰 flash 写，PSRAM 栈安全。 */
     if (xiaozhi_task_create(xiaozhi_sdcard_task, "sd_monitor", XIAOZHI_STACK_4K, NULL, XIAOZHI_PRIO_LOWEST, NULL,
@@ -739,10 +661,6 @@ esp_err_t xiaozhi_sdcard_ensure_path(const char *rel)
 esp_err_t xiaozhi_sdcard_reclaim(uint64_t keep_free_bytes)
 {
     (void)keep_free_bytes;
-    return ESP_ERR_NOT_SUPPORTED;
-}
-esp_err_t xiaozhi_sdcard_selftest(void)
-{
     return ESP_ERR_NOT_SUPPORTED;
 }
 const char *xiaozhi_sdcard_root(void)

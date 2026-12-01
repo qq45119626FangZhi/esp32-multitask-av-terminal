@@ -32,7 +32,7 @@ static const char *s_mode_names[XIAOZHI_MODE_MAX] = {"voice", "doorbell", "monit
 /* 屏幕标题（仅做状态提示，不影响语音界面其它对象） */
 static const char *s_mode_titles[XIAOZHI_MODE_MAX] = {"AI监控｜语音", "AI监控｜门铃", "AI监控｜监控"};
 /* 切换来源名（日志用） */
-static const char *s_src_names[] = {"boot", "button", "voice", "remote", "timeout"};
+static const char *s_src_names[] = {"boot", "button", "voice", "remote"};
 
 static xiaozhi_mode_t s_mode = XIAOZHI_MODE_VOICE;
 static xiaozhi_mode_ops_t s_ops[XIAOZHI_MODE_MAX][XIAOZHI_APPMODE_MAX_OPS];
@@ -73,18 +73,6 @@ static bool xiaozhi_appmode_name_to_mode(const char *name, xiaozhi_mode_t *out)
     return false;
 }
 
-/* 打印一个模式的状态（挂接钩子时会打印，便于确认模块已接入） */
-static void xiaozhi_appmode_log_ops(void)
-{
-    for (int i = 0; i < XIAOZHI_MODE_MAX; i++) {
-        for (int k = 0; k < s_ops_count[i]; k++) {
-            const xiaozhi_mode_ops_t *op = &s_ops[i][k];
-            ESP_LOGI(TAG, "handler registered: %s #%d (enter=%d exit=%d trigger=%d)", s_mode_names[i], k,
-                     op->on_enter != NULL, op->on_exit != NULL, op->on_trigger != NULL);
-        }
-    }
-}
-
 /* -------------------------------------------------------------------------- */
 /* 模式切换（只在 appmode 任务上下文中执行，天然串行）                          */
 /* -------------------------------------------------------------------------- */
@@ -97,7 +85,6 @@ static void xiaozhi_appmode_apply(xiaozhi_mode_t mode, xiaozhi_mode_src_t src)
 
     /* 已处于目标模式：只转发 trigger（例如门铃被再次按下） */
     if (mode == s_mode) {
-        ESP_LOGI(TAG, "mode %s already active (src=%s)", s_mode_names[mode], xiaozhi_appmode_src_name(src));
         for (int k = 0; k < s_ops_count[mode]; k++) {
             if (s_ops[mode][k].on_trigger != NULL) {
                 s_ops[mode][k].on_trigger(mode, src, s_ops[mode][k].ctx);
@@ -125,8 +112,6 @@ static void xiaozhi_appmode_apply(xiaozhi_mode_t mode, xiaozhi_mode_src_t src)
         }
     }
 
-    ESP_LOGI(TAG, "mode: %s -> %s (src=%s)", s_mode_names[old_mode], s_mode_names[mode], xiaozhi_appmode_src_name(src));
-
     /* 4. 界面提示 + 向云端同步当前模式 */
     xiaozhi_appmode_refresh_ui();
     xiaozhi_ws_send_iot_mode_state(s_mode_names[mode]);
@@ -137,7 +122,6 @@ static void xiaozhi_appmode_task(void *arg)
     (void)arg;
     xiaozhi_appmode_req_t req;
 
-    ESP_LOGI(TAG, "task started, default mode: %s", s_mode_names[s_mode]);
     /* 上电先刷新一次标题（此时 LVGL 可能尚未就绪，内部做了空判断） */
     xiaozhi_appmode_refresh_ui();
 
@@ -176,7 +160,6 @@ void xiaozhi_appmode_init(void)
         return;
     }
 
-    ESP_LOGI(TAG, "init ok, modes: voice/doorbell/monitor (sw2/sw3 click, voice SetMode)");
 }
 
 esp_err_t xiaozhi_appmode_register(xiaozhi_mode_t mode, const xiaozhi_mode_ops_t *ops)
@@ -190,7 +173,6 @@ esp_err_t xiaozhi_appmode_register(xiaozhi_mode_t mode, const xiaozhi_mode_ops_t
     }
     s_ops[mode][s_ops_count[mode]] = *ops;
     s_ops_count[mode]++;
-    xiaozhi_appmode_log_ops();
     return ESP_OK;
 }
 
@@ -252,7 +234,6 @@ void xiaozhi_appmode_button_doorbell(void)
 esp_err_t xiaozhi_appmode_voice_command(cJSON *parameters)
 {
     xiaozhi_mode_t target = XIAOZHI_MODE_VOICE;
-    xiaozhi_mode_t current = xiaozhi_appmode_get();
 
     /*
      * 兼容两种参数写法（云端/大模型可能给字符串也可能给数字）：
@@ -268,7 +249,6 @@ esp_err_t xiaozhi_appmode_voice_command(cJSON *parameters)
 
         if (cJSON_IsString(item)) {
             if (strcasecmp(item->valuestring, "next") == 0 || strcasecmp(item->valuestring, "switch") == 0) {
-                ESP_LOGI(TAG, "voice: switch to next mode");
                 return xiaozhi_appmode_request_next(XIAOZHI_MODE_SRC_VOICE);
             }
             if (!xiaozhi_appmode_name_to_mode(item->valuestring, &target)) {
@@ -297,7 +277,6 @@ esp_err_t xiaozhi_appmode_voice_command(cJSON *parameters)
         return xiaozhi_appmode_request_next(XIAOZHI_MODE_SRC_VOICE);
     }
 
-    ESP_LOGI(TAG, "voice: mode %s -> %s", s_mode_names[current], s_mode_names[target]);
     return xiaozhi_appmode_request(target, XIAOZHI_MODE_SRC_VOICE);
 }
 
@@ -335,7 +314,6 @@ bool xiaozhi_appmode_voice_text(const char *text)
     /* 1. 无明确目标：“切换模式 / 下一个模式” -> 循环切 */
     if (xiaozhi_appmode_has_kw(text, "下一个") || xiaozhi_appmode_has_kw(text, "下个模式") ||
         xiaozhi_appmode_has_kw(text, "next")) {
-        ESP_LOGI(TAG, "voice-text: \"%s\" -> next", text);
         xiaozhi_appmode_request_next(XIAOZHI_MODE_SRC_VOICE);
         return true;
     }
@@ -345,26 +323,22 @@ bool xiaozhi_appmode_voice_text(const char *text)
         xiaozhi_appmode_has_kw(text, "退出门铃") || xiaozhi_appmode_has_kw(text, "关闭门铃") ||
         xiaozhi_appmode_has_kw(text, "回到语音") || xiaozhi_appmode_has_kw(text, "返回语音") ||
         xiaozhi_appmode_has_kw(text, "语音模式") || xiaozhi_appmode_has_kw(text, "聊天模式")) {
-        ESP_LOGI(TAG, "voice-text: \"%s\" -> voice", text);
         xiaozhi_appmode_request(XIAOZHI_MODE_VOICE, XIAOZHI_MODE_SRC_VOICE);
         return true;
     }
 
     /* 3. 门铃 / 监控 */
     if (xiaozhi_appmode_has_kw(text, "门铃") || xiaozhi_appmode_has_kw(text, "doorbell")) {
-        ESP_LOGI(TAG, "voice-text: \"%s\" -> doorbell", text);
         xiaozhi_appmode_request(XIAOZHI_MODE_DOORBELL, XIAOZHI_MODE_SRC_VOICE);
         return true;
     }
     if (xiaozhi_appmode_has_kw(text, "监控") || xiaozhi_appmode_has_kw(text, "monitor")) {
-        ESP_LOGI(TAG, "voice-text: \"%s\" -> monitor", text);
         xiaozhi_appmode_request(XIAOZHI_MODE_MONITOR, XIAOZHI_MODE_SRC_VOICE);
         return true;
     }
 
     /* 4. 只说了“语音/voice” */
     if (xiaozhi_appmode_has_kw(text, "语音") || xiaozhi_appmode_has_kw(text, "voice")) {
-        ESP_LOGI(TAG, "voice-text: \"%s\" -> voice", text);
         xiaozhi_appmode_request(XIAOZHI_MODE_VOICE, XIAOZHI_MODE_SRC_VOICE);
         return true;
     }
@@ -394,10 +368,5 @@ void xiaozhi_appmode_refresh_ui(void)
 
 bool xiaozhi_appmode_voice_enabled(void)
 {
-#if XIAOZHI_APPMODE_VOICE_GATE
-    /* 门铃模式仍需要语音（响铃/对话），只有监控模式屏蔽语音链路 */
-    return !xiaozhi_appmode_is(XIAOZHI_MODE_MONITOR);
-#else
     return true;
-#endif
 }

@@ -127,7 +127,6 @@ static esp_err_t camview_ensure_pix_buf(int w, int h)
         return ESP_ERR_NO_MEM;
     }
     s_pix_bytes = bytes;
-    ESP_LOGI(TAG, "image buffer: %u bytes", (unsigned)bytes);
     return ESP_OK;
 }
 
@@ -143,7 +142,6 @@ static esp_err_t camview_ensure_dec_buf(size_t bytes)
         return ESP_ERR_NO_MEM;
     }
     s_dec_bytes = bytes;
-    ESP_LOGI(TAG, "decode buffer: %u bytes", (unsigned)bytes);
     return ESP_OK;
 }
 
@@ -279,13 +277,9 @@ static void camview_task(void *arg)
     int64_t next_grab_us = 0;
     uint32_t fail_count = 0;
 
-    /* 每 5 s 打一行统计：区分"帧没来(grab)"、"帧来了但解不开(dec)"、"解开了但没画(show)"，
-     * 出黑屏时看这一行就能定位卡在哪一环，不必再靠猜。
-     * 采集帧率同时发布到 /api/status 的 cam_fps，方便上位机/网页直接读（不依赖日志级别）。 */
+    /* 采集帧率发布到 /api/status 的 cam_fps（不依赖日志级别） */
     int64_t stat_us = esp_timer_get_time();
-    uint32_t stat_frames = 0, stat_grab = 0, stat_show = 0, stat_dec = 0;
-
-    ESP_LOGI(TAG, "preview task start: %dx%d @ %d fps%s", dst_w, dst_h, fps, s_fullscreen ? " (fullscreen)" : "");
+    uint32_t stat_frames = 0;
 
     while (s_running) {
         /* 到点才取帧：没到就等一小段，把采集速率压在 XIAOZHI_CAM_FPS */
@@ -308,7 +302,6 @@ static void camview_task(void *arg)
         camera_fb_t *fb = xiaozhi_camera_grab();
         if (fb == NULL) {
             fail_count++;
-            stat_grab++;
             if (fail_count == 1 || (fail_count % 20) == 0) {
                 ESP_LOGW(TAG, "grab failed (%u times)", (unsigned)fail_count);
             }
@@ -354,26 +347,17 @@ static void camview_task(void *arg)
                 .dst_h = dst_h,
                 .swap_bytes = XIAOZHI_CAMVIEW_SWAP_SRC_BYTES,
             };
-            if (xiaozhi_lvgl_video_update(camview_paint, &paint, 0) == ESP_OK) {
-                stat_show++;
-            }
+            (void)xiaozhi_lvgl_video_update(camview_paint, &paint, 0);
         }
 
         xiaozhi_camera_return(fb);
 
-        /* 5 s 一次统计：show 为 0 且 grab 一直涨 = 摄像头没出帧（cam_hal 层面）；
-         * grab 正常但 dec 在涨 = 解码失败；两者都正常但画面仍黑 = LVGL 侧问题。
-         * grab 计数 = 实际采集帧率（录像/推流 tap 的上限）。 */
+        /* 5 s 一次帧率统计：grab 计数 = 实际采集帧率（录像/推流 tap 的上限） */
         int64_t stat_elapsed = esp_timer_get_time() - stat_us;
         if (stat_elapsed >= 5000000) {
             s_grab_fps_x10 = (uint32_t)((uint64_t)stat_frames * 10000000ULL / (uint64_t)stat_elapsed);
-            ESP_LOGI(TAG, "stat: grab=%u show=%u grab_fail=%u dec_fail=%u", (unsigned)stat_frames,
-                     (unsigned)stat_show, (unsigned)stat_grab, (unsigned)stat_dec);
             stat_us = esp_timer_get_time();
             stat_frames = 0;
-            stat_show = 0;
-            stat_grab = 0;
-            stat_dec = 0;
         }
 
         /* 不再固定 sleep 到 1/fps：grab 通常能立刻拿到已缓存的帧（fb_count=3），
@@ -383,7 +367,6 @@ static void camview_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
-    ESP_LOGI(TAG, "preview task stop");
     s_task = NULL;
     if (s_task_done != NULL) {
         xSemaphoreGive(s_task_done);
@@ -449,7 +432,6 @@ static void camview_disp_task(void *arg)
         xSemaphoreGive(s_disp_lock);
     }
 
-    ESP_LOGI(TAG, "disp task stop");
     s_disp_task = NULL;
     if (s_disp_done != NULL) {
         xSemaphoreGive(s_disp_done);
@@ -519,8 +501,8 @@ static void camview_disp_stop(void)
 static void camview_mode_monitor_enter(xiaozhi_mode_t mode, xiaozhi_mode_src_t src, void *ctx)
 {
     (void)mode;
+    (void)src;
     (void)ctx;
-    ESP_LOGI(TAG, "monitor enter (src=%d): start camera + fullscreen view", (int)src);
 
     if (!xiaozhi_camera_ready()) {
         esp_err_t err = xiaozhi_camera_init(XIAOZHI_CAM_FMT_JPEG);
@@ -544,7 +526,6 @@ static void camview_mode_monitor_exit(xiaozhi_mode_t mode, void *ctx)
 {
     (void)mode;
     (void)ctx;
-    ESP_LOGI(TAG, "monitor exit: close view");
     (void)xiaozhi_camview_close();
 #if !XIAOZHI_CAM_KEEP_INIT
     if (xiaozhi_camera_ready()) {
@@ -553,7 +534,6 @@ static void camview_mode_monitor_exit(xiaozhi_mode_t mode, void *ctx)
 #else
     /* 本板 OV2640 无 PWDN/RESET 控制，deinit 后二次 init 会 SCCB 超时，
      * 因此保持摄像头初始化，只关闭预览视图（详见 xiaozhi_camera.h 的宏说明）。 */
-    ESP_LOGI(TAG, "monitor exit: keep camera initialized (XIAOZHI_CAM_KEEP_INIT=1)");
 #endif
 }
 
@@ -586,8 +566,6 @@ esp_err_t xiaozhi_camview_init(void)
         ESP_LOGE(TAG, "register monitor hooks failed: %s", esp_err_to_name(err));
         return err;
     }
-    ESP_LOGI(TAG, "mode-bound: camera runs only in MONITOR mode (fullscreen %dx%d @ %d fps)",
-             XIAOZHI_CAMVIEW_FULL_W, XIAOZHI_CAMVIEW_FULL_H, XIAOZHI_CAMVIEW_FULL_FPS);
     return ESP_OK;
 #else
     /* 旧行为：上电即右上角常驻叠加预览（需要摄像头已初始化） */
@@ -679,8 +657,6 @@ esp_err_t xiaozhi_camview_open(bool fullscreen)
         ESP_LOGW(TAG, "display task unavailable: %s", esp_err_to_name(derr));
     }
 
-    ESP_LOGI(TAG, "view open: %dx%d (%s), psram free: %u KB", w, h, fullscreen ? "fullscreen" : "overlay",
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     return ESP_OK;
 }
 
@@ -725,7 +701,6 @@ esp_err_t xiaozhi_camview_close(void)
     s_h = XIAOZHI_CAMVIEW_H;
     s_fullscreen = false;
 
-    ESP_LOGI(TAG, "view closed, psram free: %u KB", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     return ESP_OK;
 }
 
@@ -767,7 +742,6 @@ esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb,
     s_tap_cb[slot] = cb;
     s_tap_ctx[slot] = ctx;
     taskEXIT_CRITICAL(&s_tap_mux);
-    ESP_LOGI(TAG, "frame tap %d %s", slot, (cb != NULL) ? "attached" : "detached");
     return ESP_OK;
 }
 

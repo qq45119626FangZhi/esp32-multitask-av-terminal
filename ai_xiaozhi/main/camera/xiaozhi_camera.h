@@ -31,12 +31,6 @@
 /* 摄像头总开关：0 = 全部接口为空实现（不初始化 DVP，不占用 PSRAM） */
 #define XIAOZHI_CAM_ENABLE           1
 
-/* 上电即初始化摄像头（M2 原有行为）：
- *   1 = 上电 xiaozhi_camera_init() + xiaozhi_camera_boot_snapshots() 抓拍自检；
- *   0 = 上电不启用摄像头（默认）：只有切到监控模式时由 xiaozhi_camview 的模式钩子
- *       xiaozhi_camera_init()，退出监控模式立即 deinit 归还 PSRAM。 */
-#define XIAOZHI_CAM_BOOT_INIT        0
-
 /* 摄像头保持初始化（默认 1，2026-11-06 修复"二次切换监控模式失败"）：
  * 本板 OV2640 的 PWDN/RESET 均为 -1（硬件固定，无 GPIO 控制），
  * esp_camera_deinit() 会停掉 XCLK，之后 esp_camera_init() 重新探测 SCCB 会一直
@@ -96,9 +90,6 @@
 /* JPEG 压缩质量：0~63，数值越小画质越好、体积越大 */
 #define XIAOZHI_CAM_JPEG_QUALITY     12
 
-/* 上电抓拍张数（M2 验收项：上电抓 3 张 QVGA JPEG 到 SD） */
-#define XIAOZHI_CAM_BOOT_SNAPSHOTS   3
-
 /* 抓拍根目录（xiaozhi/door 由 xiaozhi_sdcard_init() 创建）
  * 抓拍只发生在门铃事件里，与事件录像同目录：/sdcard/xiaozhi/door/<日期>/SNAP_*.jpg */
 #define XIAOZHI_CAM_SNAPSHOT_DIR     XIAOZHI_SD_DOOR_DIR
@@ -135,5 +126,4 @@ void xiaozhi_camera_return(camera_fb_t *fb);
  * SD 未挂载或写失败时返回错误，不影响其它功能 */
 esp_err_t xiaozhi_camera_snapshot(const char *tag);
 
-/* 上电自检抓拍：连续抓 count 张 JPEG（间隔 200ms），返回成功张数 */
-int xiaozhi_camera_boot_snapshots(int count);
+

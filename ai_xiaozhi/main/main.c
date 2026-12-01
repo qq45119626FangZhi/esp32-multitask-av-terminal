@@ -36,8 +36,6 @@ void xiaozhi_process_text_frame(char *text_frame);
 void process_binary_audio_frame(const char *bin_data, int data_len);
 /* 创建一个任务，用于处理小智的音频数据发送至服务器 */
 void xiaozhi_ws_send_audio_task(void *pvParameters);
-/* 封装一个测试任务，用于短接两个环形缓冲区 */
-void xiaozhi_ringbuffer_test(void *pvParameters);
 #define TAG "main"
 
 xiaozhi_handle_t xiaozhi_handle;
@@ -101,22 +99,11 @@ void app_main(void)
     // 成功后标题栏右侧显示 "YYYY-MM-DD HH:MM:SS"，未授时保持 "--"
     xiaozhi_time_start();
     // 获取验证码的初始化
-    /* SoftAP 对照实验：纯 AP 模式没有外网，xiaozhi_active_init() 内部是
-     * while(失败) 死循环重试，会卡住 app_main 导致后面的 httpd 起不来。
-     * 该实验结束后把 xiaozhi_wifi.h 里的宏置 0 即恢复。 */
-#if !(XIAOZHI_WIFI_SOFTAP_TEST && XIAOZHI_WIFI_SOFTAP_PURE)
     xiaozhi_active_init();
-#endif
     // ES8311的初始化
     xiaozhi_audio_init();
     // 摄像头初始化（M2）：SCCB 复用上面刚创建的 I2C 总线，必须放在 xiaozhi_audio_init() 之后
-    // 默认不再上电初始化：XIAOZHI_CAM_BOOT_INIT=0 时摄像头由监控模式钩子按需启动
-    // （置 1 可恢复 M2 的“上电初始化 + 抓拍自检”验证行为）
-#if XIAOZHI_CAM_BOOT_INIT
-    xiaozhi_camera_init(XIAOZHI_CAM_FMT_JPEG);
-    // 上电抓拍自检：抓 XIAOZHI_CAM_BOOT_SNAPSHOTS(3) 张 QVGA JPEG 到 SD
-    xiaozhi_camera_boot_snapshots(XIAOZHI_CAM_BOOT_SNAPSHOTS);
-#endif
+    // 默认由监控模式钩子按需初始化，上电不启用
     // 摄像头预览视图：默认只注册监控模式钩子（不建画面、不启用摄像头）；
     // 切到监控模式 = 启动摄像头 + 全屏预览，切走 = 关闭画面 + 释放摄像头
     xiaozhi_camview_init();
@@ -138,11 +125,7 @@ void app_main(void)
     // 解码器decoder的初始化
     xiaozhi_audio_decoder_init();
     // ws初始化
-    /* SoftAP 对照实验：ws 初始化要用 active 阶段拿到的 websocket_token，
-     * 纯 AP 模式没外网拿不到（NULL），会在这里 strlen(NULL) 崩溃，所以一并跳过。 */
-#if !(XIAOZHI_WIFI_SOFTAP_TEST && XIAOZHI_WIFI_SOFTAP_PURE)
     xiaozhi_ws_init();
-#endif
     // M6 局域网 Web（esp_http_server）：手机浏览器访问板子 IP 即可
     //   浏览/下载 SD 卡文件、看 MJPEG 实时预览（预览只在监控模式可用）
     // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
@@ -152,11 +135,8 @@ void app_main(void)
     xiaozhi_net_init();
 
     /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
-    /* SoftAP 对照实验：ws_client 未创建（上面跳过了 ws_init），这个发送任务不能起 */
-#if !(XIAOZHI_WIFI_SOFTAP_TEST && XIAOZHI_WIFI_SOFTAP_PURE)
     xiaozhi_task_create(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", XIAOZHI_STACK_16K, NULL,
                         XIAOZHI_PRIO_AUDIO, NULL, 1);
-#endif
 
     // OTA 回滚保护确认：启动流程走到这里说明新固件能正常跑起来，
     // 调用 esp_ota_mark_app_valid_cancel_rollback() 取消"下次自动回退旧分区"。
@@ -169,35 +149,25 @@ void adc_button_cb(void *arg, void *usr_data)
     uint8_t event_type = (uint8_t)usr_data;
     switch (event_type) {
         case SW2_SINGLE_CLICK:
-            ESP_LOGI(TAG, "SW2 SINGLE CLICK");
 #if XIAOZHI_APPMODE_SW2_SINGLE_SWITCH
             // 切换工作模式：语音 -> 门铃 -> 监控 -> 语音
             xiaozhi_appmode_button_switch();
 #endif
             break;
         case SW2_LONG_PRESS_START:
-            ESP_LOGI(TAG, "SW2 LONG PRESS START");
 #if XIAOZHI_APPMODE_SW2_LONG_DOORBELL
             // 门铃触发：切到门铃模式（已在该模式时作为重复触发）
             xiaozhi_appmode_button_doorbell();
 #endif
             break;
         case SW3_SINGLE_CLICK:
-            ESP_LOGI(TAG, "SW3 SINGLE CLICK");
-#if XIAOZHI_APPMODE_SW3_SINGLE_SWITCH
-            // 切换工作模式：语音 -> 门铃 -> 监控 -> 语音
-            xiaozhi_appmode_button_switch();
-#else
             // SW3 单击：显示/隐藏屏幕最下一行的推流地址（显示时在其它 UI 之上）
             xiaozhi_lvgl_toggle_stream_url();
-#endif
             break;
         case SW3_LONG_PRESS_START:
-            ESP_LOGI(TAG, "SW3 LONG PRESS START");
             xiaozhi_wifi_reset();
             break;
         case SW2_DOUBLE_CLICK:
-            ESP_LOGI(TAG, "SW2 DOUBLE CLICK");
 #if XIAOZHI_APPMODE_SW2_DOUBLE_DETAIL
             // 设备详情页（版本 / Flash / PSRAM / SD），再双击一次关闭
             xiaozhi_lvgl_toggle_device_detail();
@@ -215,20 +185,6 @@ void create_all_ring_buffer(void)
     xiaozhi_handle.ring_buffer_encoder2ws_handle = xiaozhi_ringbuf_create(XIAOZHI_RINGBUF_16K, RINGBUF_TYPE_NOSPLIT);
     // ws2decoder的环形缓冲区
     xiaozhi_handle.ring_buffer_ws2decoder_handle = xiaozhi_ringbuf_create(XIAOZHI_RINGBUF_16K, RINGBUF_TYPE_NOSPLIT);
-}
-
-/* 封装一个测试任务，用于短接两个环形缓冲区 */
-void xiaozhi_ringbuffer_test(void *pvParameters)
-{
-    // while (1) {
-    //     size_t size = 0;
-    //     // 从encoder2ws的环形缓冲区提取数据
-    //     void *rev_pointer = xRingbufferReceive(xiaozhi_handle.ring_buffer_encoder2ws_handle, &size, portMAX_DELAY);
-    //     // 放入至ws2decoder的环形缓冲区
-    //     xRingbufferSend(xiaozhi_handle.ring_buffer_ws2decoder_handle, rev_pointer, size, portMAX_DELAY);
-    //     // 释放环形缓冲区
-    //     vRingbufferReturnItem(xiaozhi_handle.ring_buffer_encoder2ws_handle, rev_pointer);
-    // }
 }
 
 // 注册被唤醒的回调
@@ -402,8 +358,7 @@ void xiaozhi_ws_send_audio_task(void *pvParameters)
         // 从encoder2ws的环形缓冲区中取出数据
         size_t rev_size = 0;
         void *rev_pointer = xRingbufferReceive(xiaozhi_handle.ring_buffer_encoder2ws_handle, &rev_size, portMAX_DELAY);
-        // ! 一定要保证小智正在listening的时候才发送音频数据
-        // ESP_LOGI(TAG, "rev_size: %d", xiaozhi_handle.xiaozhi_state);
+        // 只有小智处于 listening 时才发送音频数据
         if (xiaozhi_handle.xiaozhi_state == XIAOZHI_STATE_LISTENING) {
             // 发送音频opus数据至服务器
             xiaozhi_ws_send_bin(rev_pointer, rev_size);

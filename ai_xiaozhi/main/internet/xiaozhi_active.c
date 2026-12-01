@@ -28,19 +28,13 @@ void xiaozhi_active_init(void)
       .path = "/xiaozhi/ota/",
       .transport_type = HTTP_TRANSPORT_OVER_SSL, // 声明使用SSL链接，协议是https
       .event_handler = _http_event_handler,
-      // .user_data = 123,
-      // .cert_pem = howsmyssl_com_root_cert_pem_start,
       .crt_bundle_attach = esp_crt_bundle_attach, // SSL证书验证
       .method = HTTP_METHOD_POST,                 // 指定请求的方法
 
   };
 
-  // esp_http_client_set_method(client, HTTP_METHOD_POST);
-  // 客户端的初始化
   client = esp_http_client_init(&config);
-  // 设置请求头
   xiaozhi_active_set_header();
-  // 设置请求体
   xiaozhi_active_set_body();
 
   // 发起请求， 打开连接，交换数据，关闭连接
@@ -63,12 +57,7 @@ void xiaozhi_active_set_header(void)
 
   sprintf(mac_str, "%02x:%02x:%02x:%02x:%02x:%02x", eth_mac[0], eth_mac[1], eth_mac[2], eth_mac[3], eth_mac[4], eth_mac[5]);
   esp_http_client_set_header(client, "Device-Id", mac_str);
-  ESP_LOGI(TAG, "Device-Id: %s", mac_str);
-
-  // 7b94d69a-9808-4c59-9c9b-704333b38aff
-
   gen_uuid(uuid_str);
-  ESP_LOGI(TAG, "uuid_str: %s", uuid_str);
   esp_http_client_set_header(client, "Client-Id", uuid_str);
 }
 // 设置请求体
@@ -115,10 +104,7 @@ void xiaozhi_active_set_body(void)
   // 设置请求体
   esp_http_client_set_post_field(client, post_data, strlen(post_data));
 
-  // 删除root
   cJSON_Delete(root);
-  // ! 不能在此释放字符中post_data
-  // cJSON_free(post_data);
 }
 
 void gen_uuid(char *out)
@@ -139,16 +125,12 @@ esp_err_t _http_event_handler(esp_http_client_event_t *evt)
   switch (evt->event_id)
   {
   case HTTP_EVENT_ERROR:
-    ESP_LOGI(TAG, "HTTP_EVENT_ERROR");
     break;
   case HTTP_EVENT_ON_CONNECTED:
-    ESP_LOGI(TAG, "HTTP_EVENT_ON_CONNECTED");
     break;
   case HTTP_EVENT_HEADER_SENT:
-    ESP_LOGI(TAG, "HTTP_EVENT_HEADER_SENT");
     break;
   case HTTP_EVENT_ON_HEADER:
-    ESP_LOGI(TAG, "HTTP_EVENT_ON_HEADER, key=%s, value=%s", evt->header_key, evt->header_value);
     if (strcmp(evt->header_key, "Content-Length") == 0)
     {
       output_len = atoi(evt->header_value);
@@ -158,34 +140,25 @@ esp_err_t _http_event_handler(esp_http_client_event_t *evt)
 
     break;
   case HTTP_EVENT_ON_DATA:
-    ESP_LOGI(TAG, "HTTP_EVENT_ON_DATA, len=%d", evt->data_len);
-    // ! 收集服务器端返回的数据
     memcpy(output_buffer + current_index, evt->data, evt->data_len);
     current_index += evt->data_len;
     break;
   case HTTP_EVENT_ON_FINISH:
-    ESP_LOGI(TAG, "HTTP_EVENT_ON_FINISH");
-    ESP_LOGI(TAG, "Total %d bytes received, output_buffer: %s", output_len, output_buffer);
-    // 提取你想要的数据
     xiaozhi_active_parse_json(output_buffer);
 
     if (output_buffer != NULL)
     {
-      // Response is accumulated in output_buffer. Uncomment the below line to print the accumulated response
-      // ESP_LOG_BUFFER_HEX(TAG, output_buffer, output_len);
       free(output_buffer);
       output_buffer = NULL;
     }
     output_len = 0;
     break;
   case HTTP_EVENT_DISCONNECTED:
-    ESP_LOGI(TAG, "HTTP_EVENT_DISCONNECTED");
     int mbedtls_err = 0;
     esp_err_t err = esp_tls_get_and_clear_last_error((esp_tls_error_handle_t)evt->data, &mbedtls_err, NULL);
     if (err != 0)
     {
-      ESP_LOGI(TAG, "Last esp error code: 0x%x", err);
-      ESP_LOGI(TAG, "Last mbedtls failure: 0x%x", mbedtls_err);
+      ESP_LOGE(TAG, "tls last esp error code: 0x%x, mbedtls failure: 0x%x", (unsigned)err, (unsigned)mbedtls_err);
     }
     if (output_buffer != NULL)
     {
@@ -195,7 +168,6 @@ esp_err_t _http_event_handler(esp_http_client_event_t *evt)
     output_len = 0;
     break;
   case HTTP_EVENT_REDIRECT:
-    ESP_LOGI(TAG, "HTTP_EVENT_REDIRECT");
     esp_http_client_set_header(evt->client, "From", "user@example.com");
     esp_http_client_set_header(evt->client, "Accept", "text/html");
     esp_http_client_set_redirection(evt->client);
@@ -249,7 +221,6 @@ void xiaozhi_active_parse_json(char *json_data)
     xiaozhi_handle.activation_code = heap_caps_calloc(strlen(activation_code) + 1, sizeof(char), MALLOC_CAP_SPIRAM);
 
     memcpy(xiaozhi_handle.activation_code, activation_code, strlen(activation_code));
-    ESP_LOGI(TAG, "activation_code: %s", xiaozhi_handle.activation_code);
 
     xiaozhi_lvgl_set_title("设备未激活...");
     xiaozhi_lvgl_set_emoji("crying");
@@ -257,9 +228,6 @@ void xiaozhi_active_parse_json(char *json_data)
     sprintf(text_arr, "请前往控制台激活 \n 激活码: %s \n 激活后请重启", xiaozhi_handle.activation_code);
     xiaozhi_lvgl_set_text(text_arr);
   }
-
-  ESP_LOGI(TAG, "websocket_url: %s", xiaozhi_handle.websocket_url);
-  ESP_LOGI(TAG, "websocket_token: %s", xiaozhi_handle.websocket_token);
 
   cJSON_Delete(root);
 }

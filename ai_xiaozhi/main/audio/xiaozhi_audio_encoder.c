@@ -30,8 +30,6 @@ void xiaozhi_audio_encoder_init(void)
 
   esp_opus_enc_get_frame_size(encoder_handle, &input_pcm_size, &output_opus_size);
 
-  ESP_LOGI(TAG, "input_pcm_size:%d, output_opus_size:%d", input_pcm_size, output_opus_size);
-
   // 为encoder输入和输出分配内存
   input_pcm_data = heap_caps_malloc(input_pcm_size, MALLOC_CAP_SPIRAM);
   output_opus_data = heap_caps_malloc(output_opus_size, MALLOC_CAP_SPIRAM);

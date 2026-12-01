@@ -54,8 +54,6 @@ void xiaozhi_sr_feed_task(void *arg)
   int16_t *i2s_buff = heap_caps_malloc(audio_chunksize * sizeof(int16_t) * feed_channel, MALLOC_CAP_SPIRAM);
   while (1)
   {
-    // 示例项目中使用的假数据
-    // esp_get_feed_data(true, i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
     // 问ES8311要数据
     xiaozhi_audio_record((uint8_t *)i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
     afe_handle->feed(afe_data, i2s_buff);
@@ -71,8 +69,6 @@ void xiaozhi_sr_fetch_task(void *arg)
     afe_fetch_result_t *result = afe_handle->fetch(afe_data);
     // 从SR的模型中提取的音频数据
     int16_t *processed_audio = result->data;
-    //  打印提取数据的大小
-    // ESP_LOGI(TAG, "fetch_data_size: %d", result->data_size);
     // vad的语音状态， 1. SLIENCE  2. SPEECH
     vad_state_t vad_state = result->vad_state;
     // 唤醒的状态， 关心：WAKENET_DETECTED
@@ -80,7 +76,6 @@ void xiaozhi_sr_fetch_task(void *arg)
 
     if (wakeup_state == WAKENET_DETECTED)
     {
-      ESP_LOGI(TAG, "检测到了唤醒词...");
       xiaozhi_handle.is_wakeup = true;
       // 初始化两个vad的状态
       xiaozhi_handle.vad_previous_state = VAD_SILENCE;

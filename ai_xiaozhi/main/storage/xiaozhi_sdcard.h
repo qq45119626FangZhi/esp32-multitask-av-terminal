@@ -54,10 +54,6 @@
 /* 1 = 挂载失败时格式化（会清空整卡数据！默认 0 保守） */
 #define XIAOZHI_SD_FORMAT_IF_FAIL 0
 
-/* 1 = 挂载成功后做一次写速自检（写 512KB 再删除），用于 M1 验收
- * 当前置 0：调试三模切换期间不向卡写任何数据 */
-#define XIAOZHI_SD_SPEED_TEST 0
-
 /* 守护任务重试周期（ms） */
 #define XIAOZHI_SD_RETRY_MS 5000
 
@@ -96,9 +92,6 @@ esp_err_t xiaozhi_sdcard_ensure_path(const char *rel);
 /* 循环覆盖：剩余空间不足 keep_free_bytes 时，删除 xiaozhi/record 与 xiaozhi/door
  * 下最旧的文件直到满足（log/config/ota/upload 不参与自动清理） */
 esp_err_t xiaozhi_sdcard_reclaim(uint64_t keep_free_bytes);
-
-/* 写速自检（写 512KB → flush → 删除），返回 ESP_OK 表示卡可正常读写 */
-esp_err_t xiaozhi_sdcard_selftest(void);
 
 /* 挂载点字符串（"/sdcard"），方便上层拼路径 */
 const char *xiaozhi_sdcard_root(void);
