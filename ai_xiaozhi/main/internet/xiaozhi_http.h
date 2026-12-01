@@ -70,6 +70,15 @@
 /* 上传分块大小（上位机 → 设备写 SD） */
 #define XIAOZHI_HTTP_RX_CHUNK        (16 * 1024)
 
+/* 读卡/发送（收包/写卡）并行管线开关（2026-12-01 实验）：
+ * 1 = 编译进管线；运行时默认值见 XIAOZHI_HTTP_PIPE_DEFAULT，可用
+ *     GET /api/dbg_pipe?on=1|0 现场切换（A/B 用）。
+ * 0 = 完全编译掉，只剩串行实现。 */
+#define XIAOZHI_HTTP_PIPE_ENABLE     1
+
+/* 管线运行时默认开关（0 = 上电走串行） */
+#define XIAOZHI_HTTP_PIPE_DEFAULT    0
+
 /* 上传默认目录（/sdcard/xiaozhi/upload，相对挂载点），首次上传时自动创建 */
 #define XIAOZHI_HTTP_UPLOAD_DIR      XIAOZHI_SD_UPLOAD_DIR_REL
 

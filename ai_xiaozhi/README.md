@@ -437,7 +437,7 @@ sdk.dir=D:\Android\SDK
   - 手机/浏览器通过 `/api/ota/upload` 推送升级包（边收边写 flash，同时落卡 `xiaozhi/ota`）；
   - 将升级包放入 SD 卡 `/sdcard/xiaozhi/ota`，通过 App 的 OTA 页或 `/api/ota/apply` 选择安装。
 - 版本号由 `CMakeLists.txt` 的 `XZ_OTA_VER` 决定（写入 `esp_app_desc.version`，App/详情页读它显示），
-  默认 `5.0.0`；打包其它版本用 `-DXZ_OTA_VER=x.y.z`，该值会缓存在 `build/CMakeCache.txt`，
+  当前默认 `6.0.0`（V6，2026-12-01 起网速优化冻结）；打包其它版本用 `-DXZ_OTA_VER=x.y.z`，该值会缓存在 `build/CMakeCache.txt`，
   之后不带 `-D` 仍是上次的值，要回默认需再显式编译一次默认版本。
 - `tools/pack_ota.ps1` 可批量生成多版本 app 镜像（默认出 V5.0 / V6.0 两个包）：
 

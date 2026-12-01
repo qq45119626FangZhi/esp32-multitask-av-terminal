@@ -101,7 +101,12 @@ void app_main(void)
     // 成功后标题栏右侧显示 "YYYY-MM-DD HH:MM:SS"，未授时保持 "--"
     xiaozhi_time_start();
     // 获取验证码的初始化
+    /* SoftAP 对照实验：纯 AP 模式没有外网，xiaozhi_active_init() 内部是
+     * while(失败) 死循环重试，会卡住 app_main 导致后面的 httpd 起不来。
+     * 该实验结束后把 xiaozhi_wifi.h 里的宏置 0 即恢复。 */
+#if !(XIAOZHI_WIFI_SOFTAP_TEST && XIAOZHI_WIFI_SOFTAP_PURE)
     xiaozhi_active_init();
+#endif
     // ES8311的初始化
     xiaozhi_audio_init();
     // 摄像头初始化（M2）：SCCB 复用上面刚创建的 I2C 总线，必须放在 xiaozhi_audio_init() 之后
@@ -133,7 +138,11 @@ void app_main(void)
     // 解码器decoder的初始化
     xiaozhi_audio_decoder_init();
     // ws初始化
+    /* SoftAP 对照实验：ws 初始化要用 active 阶段拿到的 websocket_token，
+     * 纯 AP 模式没外网拿不到（NULL），会在这里 strlen(NULL) 崩溃，所以一并跳过。 */
+#if !(XIAOZHI_WIFI_SOFTAP_TEST && XIAOZHI_WIFI_SOFTAP_PURE)
     xiaozhi_ws_init();
+#endif
     // M6 局域网 Web（esp_http_server）：手机浏览器访问板子 IP 即可
     //   浏览/下载 SD 卡文件、看 MJPEG 实时预览（预览只在监控模式可用）
     // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
@@ -143,8 +152,11 @@ void app_main(void)
     xiaozhi_net_init();
 
     /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
+    /* SoftAP 对照实验：ws_client 未创建（上面跳过了 ws_init），这个发送任务不能起 */
+#if !(XIAOZHI_WIFI_SOFTAP_TEST && XIAOZHI_WIFI_SOFTAP_PURE)
     xiaozhi_task_create(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", XIAOZHI_STACK_16K, NULL,
                         XIAOZHI_PRIO_AUDIO, NULL, 1);
+#endif
 
     // OTA 回滚保护确认：启动流程走到这里说明新固件能正常跑起来，
     // 调用 esp_ota_mark_app_valid_cancel_rollback() 取消"下次自动回退旧分区"。

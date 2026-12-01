@@ -15,7 +15,7 @@
 param(
     [string[]]$Versions = @('5.0.0', '6.0.0'),
     [string]$IdfProfile = 'C:\Espressif\tools\Microsoft.v5.3.4.PowerShell_profile.ps1',
-    [string]$DefaultVer = '5.0.0',
+    [string]$DefaultVer = '6.0.0',
     [switch]$KeepLast
 )
 

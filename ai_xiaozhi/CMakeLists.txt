@@ -10,9 +10,15 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # 打包不同版本的 OTA 包时用 -DXZ_OTA_VER=x.y.z 覆盖，不需要改本文件：
 #   idf.py -DXZ_OTA_VER=2.0.0 build   → build/esp32_aixiaozhi.bin 就是 V2.0 的包
 # 注意：该值会缓存在 build/CMakeCache.txt，之后不加 -D 也仍是上次的值，
-#       要回到默认 1.0.0 需再执行一次 idf.py -DXZ_OTA_VER=1.0.0 build。
+#       要回到默认 6.0.0 需再执行一次 idf.py -DXZ_OTA_VER=6.0.0 build。
+#
+# V6（2026-12-01）冻结说明：网速优化线到此结束，不再继续调 WiFi/下载吞吐。
+#   本版保留内容：下载缓冲优先内部 RAM；可选音频管线由 ?pipe=1 打开（默认 pipe=0，
+#   行为与 V5 等价）；WiFi 强制 HT20（XIAOZHI_WIFI_FORCE_HT20=1）保留。
+#   结论：语音模式下 SD 下载 70~190 KB/s 是设备与热点之间的空口上限，
+#   SD 读/内部 RAM/TCP 窗口/语音模式均已排除，改代码无收益。
 if(NOT DEFINED XZ_OTA_VER)
-    set(XZ_OTA_VER "5.0.0")
+    set(XZ_OTA_VER "6.0.0")
 endif()
 project(esp32_aixiaozhi VERSION ${XZ_OTA_VER})
 
