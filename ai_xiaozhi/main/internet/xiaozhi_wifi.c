@@ -171,7 +171,6 @@ void xiaozhi_wifi_init(void)
   {
     ESP_LOGW(TAG, "esp_wifi_set_ps(NONE) failed: %s (throughput may drop)", esp_err_to_name(ps_err));
   }
-  }
 
   EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                                          WIFI_CONNECTED_BIT,
