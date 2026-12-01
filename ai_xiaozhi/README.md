@@ -198,25 +198,61 @@ esp32-multitask-av-terminal/
 7. 创建 WebSocket 音频发送任务。
 8. 调用 `xiaozhi_ota_mark_valid()`，取消启动失败自动回滚。
 
-### 主要 FreeRTOS 任务
+### 任务、栈与内存占用
 
-| 任务名 | 功能 | 栈 | 优先级 | 核心 |
-|---|---|---:|---:|---:|
-| `appmode` | 三模式仲裁队列 | 4 KB | HIGH(4) | 0 |
-| `xiaozhi_sr_feed_task` | ES8311 音频喂给 AFE | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_sr_fetch_task` | 唤醒/VAD/PCM 输出 | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_audio_encoder_task` | PCM → Opus | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_audio_decoder_task` | Opus → PCM | 32 KB | AUDIO(5) | 1 |
-| `xiaozhi_ws_send_audio_task` | 发送 Opus 至 WebSocket | 16 KB | AUDIO(5) | 1 |
-| `cam_preview` | 摄像头预览与帧分发 | 8 KB | NORMAL(3) | 0 |
-| `recorder` | MJPEG-AVI 写盘 | 6 KB | LOW(2) | 0 |
-| `doorbell` | 门铃事件处理 | 4 KB | NORMAL(3) | 0 |
-| `sd_monitor` | SD 插拔与重挂载守护 | 4 KB | LOWEST(1) | 0 |
-| `time` | SNTP 后每秒刷新时间 | 4 KB | LOW(2) | 0 |
-| `http_stream` | MJPEG 流发送 | 5 KB | NORMAL(3) | 0 |
-| `led_follow` | 摄像头状态轮询与 WS2812 控制 | 2.5 KB | LOW(2) | 0 |
+约定：业务任务一律通过 `xiaozhi_task_create()` 创建，栈**优先分配在 PSRAM**（`MALLOC_CAP_SPIRAM`），失败才回落内部 RAM；
+栈大小与优先级枚举集中在 `main/common/xiaozhi_common.h`（`xiaozhi_task_stack_t` / `xiaozhi_task_prio_t`），禁止写魔法数字。
 
-所有业务任务统一通过 `xiaozhi_task_create()` 创建：优先把栈放到 PSRAM，失败时回落内部 RAM。LVGL 任务与定时器由 `esp_lvgl_port` 管理。
+**业务任务（默认创建 14 个，栈在 PSRAM，合计 197,632 B ≈ 193 KB）**
+
+| 任务 | 栈 | 优先级 | 核心 | 主循环逻辑 |
+|---|---:|---:|---:|---|
+| `appmode` | 4 KB | HIGH(4) | 0 | 阻塞等模式切换队列，串行执行旧模式 `on_exit` → 新模式 `on_enter`，刷新标题/表情并上报 IoT `Mode`；本身不碰硬件，外设启停全靠各模块注册的钩子 |
+| `xiaozhi_sr_feed_task` | 32 KB | AUDIO(5) | 1 | I2S 读一块 ES8311 PCM → `afe->feed()`；阻塞点就是 I2S 读，节奏由音频硬件时钟决定 |
+| `xiaozhi_sr_fetch_task` | 32 KB | AUDIO(5) | 1 | `afe->fetch()` 取 WakeNet/VAD 结果；唤醒后先补 `vad_cache`（前滚缓存，避免吃字）再输出，仅"已唤醒 + `VAD_SPEECH`"时写 `sr2encoder` |
+| `xiaozhi_audio_encoder_task` | 32 KB | AUDIO(5) | 1 | 从 `sr2encoder` 反复取块凑满 60 ms PCM 一帧 → Opus（16 kHz/单声道/32 kbps）→ 写 `encoder2ws` |
+| `xiaozhi_audio_decoder_task` | 32 KB | AUDIO(5) | 1 | 从 `ws2decoder` 取 Opus 帧逐帧解码 → `esp_codec_dev_write()` 直接播；是否该播由 WS 文本帧控制，本任务只管往下流 |
+| `xiaozhi_ws_send_audio_task` | 16 KB | AUDIO(5) | 1 | 从 `encoder2ws` 取一包；只有 `LISTENING` 状态才 `send_bin`，其它状态取出即丢（收纳状态空转） |
+| `cam_preview` | 8 KB | NORMAL(3) | 0 | 30 fps 限速 grab；同一帧按 tap 分发给录像/推流（不二次抓帧）；到绘制时刻把 JPEG 拷进 64 KB 帧缓冲并释放信号量 |
+| `cam_disp` | 8 KB | LOW(2) | 1 | 等新帧信号量 → JPEG 解 RGB565 → 缩放 + 北京时间水印 → 非阻塞取 LVGL 锁刷屏，取不到就丢帧，绝不阻塞采集 |
+| `recorder` | 6 KB | LOW(2) | 0 | 监控模式吃 camview 的 tap 队列、事件录像自己 grab；写 MJPEG-AVI（24 fps），180 s 切片、每 3 s 回填 AVI 头 + fsync、剩余 < 16 MB 触发回收最旧文件 |
+| `doorbell` | 4 KB | NORMAL(3) | 0 | 等门铃队列：去抖 → 起事件录像 → 响铃 → WS 上报 `Doorbell` → 追加 `event.csv`（每次写完即 flush） |
+| `sd_monitor` | 4 KB | LOWEST(1) | 0 | 周期 fstatfs 探卡（无 CD 脚）；掉卡卸载，下一轮按 20/10/5 MHz 逐档降速重挂 |
+| `time` | 4 KB | LOW(2) | 0 | 一次性 SNTP 校时（成功后 `deinit` 停掉后台轮询），之后每 1 s 刷新屏幕时间；未授时或全屏预览时跳过 |
+| `xiaozhi_net` | 6 KB | LOW(2) | 0 | TCP 8080：listen/accept 单客户端，行协议 `GET/PUT/LS/DEL/STAT/PING/QUIT` |
+| `http_stream` | 5 KB | NORMAL(3) | 0 | 收 `/stream` 请求；帧 tap 回调把 JPEG 拷进 2 槽 PSRAM 环缓（15 fps，满则丢最旧）；发送时 multipart 头 + JPEG 合并成一次 `send_chunk` |
+| `led_follow` | 2.5 KB | LOW(2) | 0 | 200 ms 轮询预览开关，仅状态跳变时点灯；`XIAOZHI_LED_FOLLOW_CAMVIEW=0`，**默认不创建**（加上则为 15 个任务、200,192 B ≈ 195.5 KB） |
+
+- 核心分配：core1 只放语音链路 + `cam_disp`（155,648 B ≈ 152 KB），其余业务任务在 core0（41,984 B ≈ 41 KB），
+  让 AFE/Opus 与显示、存储、网络互不抢同一个核。
+- 栈本身在 PSRAM，但每个任务的 TCB（约 0.5 KB）仍在内部 RAM；启动日志逐条打印
+  `stack=… prio=… core=… -> PSRAM/internal RAM`，现场可据此确认是否发生过回落。
+
+**组件与系统任务（内部 RAM，合计约 40 KB）**
+
+| 任务 | 栈 | 优先级 | 核心 | 说明 |
+|---|---:|---:|---:|---|
+| `httpd` | 4~8 KB 自适应 | 5 | 无绑定 | 本地 HTTP 服务；期望 8 KB，按启动时内部 RAM 最大连续块裁剪，下限 4 KB（IDF 默认 4096） |
+| `websocket_task` | 4 KB | 5 | 无绑定 | `esp_websocket_client` 内部收发与重连（连接/网络超时 3 s），TLS 握手也在这里 |
+| `cam_task` | 4 KB | 23 | 0 | `esp32-camera` 内部取帧任务（`CONFIG_CAMERA_TASK_STACK_SIZE`，优先级 `configMAX_PRIORITIES-2`） |
+| `lvgl` | 8 KB | 4 | 无绑定 | `esp_lvgl_port` 渲染/刷新任务，最大睡眠 500 ms，tick 5 ms |
+| `http_dl_pipe` / `http_ul_pipe` | 4 KB ×1 | 2 | 无绑定 | 仅 `pipe=1` 时按下载/上传临时创建（一个连接一个），结束即退出 |
+| `main` | 3.5 KB | 1 | 0 | `app_main`，初始化完返回即被删除，栈随之回收 |
+| `esp_timer` | 3.5 KB | 22 | 0 | 高精度定时器回调（OTA 延时重启） |
+| `sys_evt` | 2.25 KB | 20 | 0 | 系统事件循环（WiFi/IP/配网事件分发） |
+| `ipc0` / `ipc1` | 1.25 KB ×2 | 24 | 各核 | 核间调用 |
+| `tcpip` | 3 KB | 18 | 0 | lwIP 协议栈 |
+| `Tmr Svc` | 2 KB | 1 | 无绑定 | FreeRTOS 软件定时器服务 |
+| `IDLE0` / `IDLE1` | 1.5 KB ×2 | 0 | 各核 | 空闲任务，兼任务看门狗（5 s） |
+| `BLE (NimBLE + controller)` | 4 KB(host) | — | 0 | 仅首次 BLE 配网期间存在，`wifi_prov_mgr_deinit()` 后释放 |
+
+- 栈合计：业务 ≈ 193 KB（PSRAM）+ 系统/组件 ≈ 40 KB（内部 RAM），不含 WiFi 驱动内部固定栈与 lwIP pbuf。
+- 系统任务优先级为 IDF 默认值，`sdkconfig` 只显式覆盖了栈大小（`MAIN/TIMER=3584`、`SYSTEM_EVENT=2304`、
+  `LWIP_TCPIP=3072`、`IPC=1280`、`IDLE=1536`、`FREERTOS_TIMER=2048`、`CAMERA=4096`、`NIMBLE_HOST=4096`）。
+- 除栈之外，PSRAM 上的固定缓冲：3 个 16 KB 音频 ringbuf（48 KB）、`cam_disp` 64 KB 帧副本、
+  MJPEG 推流 2 × 64 KB 上限；内部 RAM 只留给 DMA（mbedtls AES-DMA、摄像头、LVGL、I2S）。
+- 当前未开 `CONFIG_FREERTOS_USE_TRACE_FACILITY`，因此没有运行时栈水位接口；需要时打开该选项并加一条
+  `uxTaskGetSystemState()` 路由即可统计各任务 `usStackHighWaterMark`。
 
 ### 音频数据流
 
@@ -437,7 +473,7 @@ sdk.dir=D:\Android\SDK
   - 手机/浏览器通过 `/api/ota/upload` 推送升级包（边收边写 flash，同时落卡 `xiaozhi/ota`）；
   - 将升级包放入 SD 卡 `/sdcard/xiaozhi/ota`，通过 App 的 OTA 页或 `/api/ota/apply` 选择安装。
 - 版本号由 `CMakeLists.txt` 的 `XZ_OTA_VER` 决定（写入 `esp_app_desc.version`，App/详情页读它显示），
-  默认 `5.0.0`；打包其它版本用 `-DXZ_OTA_VER=x.y.z`，该值会缓存在 `build/CMakeCache.txt`，
+  当前默认 `6.0.0`（V6，2026-12-01 起网速优化冻结）；打包其它版本用 `-DXZ_OTA_VER=x.y.z`，该值会缓存在 `build/CMakeCache.txt`，
   之后不带 `-D` 仍是上次的值，要回默认需再显式编译一次默认版本。
 - `tools/pack_ota.ps1` 可批量生成多版本 app 镜像（默认出 V5.0 / V6.0 两个包）：
 

@@ -38,6 +38,9 @@
 /* ---------------- 静态资源 ---------------- */
 
 static httpd_handle_t s_server = NULL;
+
+/* 并行管线运行时开关（A/B 用，GET /api/dbg_pipe?on=1|0 可改） */
+static volatile int s_pipe_on = XIAOZHI_HTTP_PIPE_DEFAULT;
 static char s_url[40] = "";
 
 /* MJPEG 帧：tap 按目标帧率写环形缓冲，发送任务取最旧一帧拷到 s_frame_tx 再发出。
@@ -841,6 +844,61 @@ static esp_err_t delete_handler(httpd_req_t *req)
     return httpd_resp_send(req, body, (size_t)n);
 }
 
+/* ---------------- 下载：读卡 / 发送 并行管线 ----------------
+ * 实测（2026-12-01，1MB 文件）：fread 读卡 ~1.0 s、socket 发送 ~0.9 s，两段串行相加
+ * 只有 ~0.5 MB/s，而两段各自都能到 ~1 MB/s。这里用「读卡任务 + 双缓冲」把两段重叠，
+ * 总时间从 read+send 降到约 max(read, send)。任务/内存申请失败时自动退回串行循环。 */
+#define XIAOZHI_HTTP_PIPE_SLOTS 2
+
+#if XIAOZHI_HTTP_PIPE_ENABLE
+
+typedef struct {
+    FILE *fp;
+    size_t want;                          /* 本请求要发的总字节数（Range 时是区间长度） */
+    size_t chunk;                         /* 单块上限 */
+    uint8_t *buf[XIAOZHI_HTTP_PIPE_SLOTS];
+    size_t len[XIAOZHI_HTTP_PIPE_SLOTS];  /* 0 = EOF 或读失败 */
+    SemaphoreHandle_t free_sem;
+    SemaphoreHandle_t data_sem;
+    SemaphoreHandle_t done_sem;
+    volatile int stop;
+    int64_t read_us;                      /* 读卡累计耗时（交给原拆分日志） */
+} http_dl_pipe_t;
+
+static void http_dl_reader_task(void *arg)
+{
+    http_dl_pipe_t *p = (http_dl_pipe_t *)arg;
+    size_t fed = 0;
+    int idx = 0;
+    while (!p->stop) {
+        if (xSemaphoreTake(p->free_sem, pdMS_TO_TICKS(2000)) != pdTRUE) {
+            continue;
+        }
+        if (p->stop) {
+            break;
+        }
+        size_t ask = p->want - fed;
+        if (ask > p->chunk) {
+            ask = p->chunk;
+        }
+        int64_t t0 = esp_timer_get_time();
+        size_t n = (ask > 0) ? fread(p->buf[idx], 1, ask, p->fp) : 0;
+        p->read_us += esp_timer_get_time() - t0;
+        p->len[idx] = n;
+        fed += n;
+        if (n == 0) {
+            xSemaphoreGive(p->data_sem); /* 空块 = 结束标记 */
+            break;
+        }
+        idx = (idx + 1) % XIAOZHI_HTTP_PIPE_SLOTS;
+        xSemaphoreGive(p->data_sem);
+    }
+    xSemaphoreGive(p->done_sem);
+    vTaskDelete(NULL);
+}
+
+#endif /* XIAOZHI_HTTP_PIPE_ENABLE */
+
 /* ---------------- 文件下载 ---------------- */
 
 static esp_err_t download_handler(httpd_req_t *req)
@@ -874,8 +932,12 @@ static esp_err_t download_handler(httpd_req_t *req)
         return httpd_resp_sendstr(req, "打开文件失败\n");
     }
 
-    /* 下载分块缓冲放 PSRAM：内部 RAM 要留给 DMA，这里每次下载都会申请一块 */
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_TX_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* 下载分块缓冲：优先内部 RAM（send 时不用从 PSRAM 取数，省掉 cache miss），
+     * 申请不到再退到 PSRAM。内部 RAM 余量不足时会自动走 PSRAM。 */
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_TX_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_TX_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (buf == NULL) {
         buf = (uint8_t *)malloc(XIAOZHI_HTTP_TX_CHUNK);
     }
@@ -976,27 +1038,111 @@ static esp_err_t download_handler(httpd_req_t *req)
     int64_t t_send_us = 0;
     esp_err_t err = ESP_OK;
     size_t total = 0;
-    while (total < want_len) {
-        int64_t t0 = esp_timer_get_time();
-        size_t ask = want_len - total;
-        if (ask > XIAOZHI_HTTP_TX_CHUNK) {
-            ask = XIAOZHI_HTTP_TX_CHUNK;
+    bool piped = false;
+
+    /* 第二块缓冲：只有真要传正文、且文件大于一块时才申请（HEAD 请求不占内存） */
+    uint8_t *buf2 = NULL;
+#if XIAOZHI_HTTP_PIPE_ENABLE
+    if (s_pipe_on && want_len > XIAOZHI_HTTP_TX_CHUNK) {
+        /* 也优先内部 RAM：读卡 DMA 落到内部 RAM 不用再经 PSRAM 拷一次，
+         * 发送端也不用从 PSRAM 取数，避免和 WiFi 抢 PSRAM 带宽 */
+        buf2 = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_TX_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (buf2 == NULL) {
+            buf2 = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_TX_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         }
-        size_t n = fread(buf, 1, ask, fp);
-        int64_t t1 = esp_timer_get_time();
-        if (n == 0) {
-            break; /* 卡被拔走/读失败 */
+        if (buf2 == NULL) {
+            buf2 = (uint8_t *)malloc(XIAOZHI_HTTP_TX_CHUNK);
         }
-        if (http_send_all(fd, buf, n) != 0) {
-            err = ESP_FAIL; /* 客户端断开 */
-            break;
-        }
-        int64_t t2 = esp_timer_get_time();
-        t_read_us += (t1 - t0);
-        t_send_us += (t2 - t1);
-        total += n;
     }
 
+    http_dl_pipe_t *pipe = NULL;
+    if (buf2 != NULL) {
+        pipe = (http_dl_pipe_t *)calloc(1, sizeof(http_dl_pipe_t));
+    }
+    if (pipe != NULL) {
+        pipe->fp = fp;
+        pipe->want = want_len;
+        pipe->chunk = XIAOZHI_HTTP_TX_CHUNK;
+        pipe->buf[0] = buf;
+        pipe->buf[1] = buf2;
+        pipe->free_sem = xSemaphoreCreateCounting(XIAOZHI_HTTP_PIPE_SLOTS, XIAOZHI_HTTP_PIPE_SLOTS);
+        pipe->data_sem = xSemaphoreCreateCounting(XIAOZHI_HTTP_PIPE_SLOTS, 0);
+        pipe->done_sem = xSemaphoreCreateBinary();
+        if (pipe->free_sem != NULL && pipe->data_sem != NULL && pipe->done_sem != NULL &&
+            xTaskCreate(http_dl_reader_task, "http_dl_pipe", 4096, pipe, XIAOZHI_PRIO_LOW, NULL) == pdPASS) {
+            int idx = 0;
+            while (total < want_len) {
+                if (xSemaphoreTake(pipe->data_sem, pdMS_TO_TICKS(15000)) != pdTRUE) {
+                    err = ESP_FAIL; /* 读卡卡死（拔卡等） */
+                    break;
+                }
+                size_t n = pipe->len[idx];
+                if (n == 0) {
+                    break; /* 短读/EOF：下面按短传处理 */
+                }
+                int64_t ts = esp_timer_get_time();
+                int rc = http_send_all(fd, pipe->buf[idx], n);
+                t_send_us += esp_timer_get_time() - ts;
+                if (rc != 0) {
+                    err = ESP_FAIL; /* 客户端断开 */
+                    break;
+                }
+                total += n;
+                xSemaphoreGive(pipe->free_sem);
+                idx = (idx + 1) % XIAOZHI_HTTP_PIPE_SLOTS;
+            }
+            /* 让读卡任务收工，等它退出后再释放缓冲/句柄 */
+            pipe->stop = 1;
+            xSemaphoreGive(pipe->free_sem);
+            (void)xSemaphoreTake(pipe->done_sem, pdMS_TO_TICKS(5000));
+            t_read_us = pipe->read_us;
+            piped = true;
+            vSemaphoreDelete(pipe->free_sem);
+            vSemaphoreDelete(pipe->data_sem);
+            vSemaphoreDelete(pipe->done_sem);
+        } else {
+            /* 任务/信号量创建失败：退回串行 */
+            if (pipe->free_sem != NULL) {
+                vSemaphoreDelete(pipe->free_sem);
+            }
+            if (pipe->data_sem != NULL) {
+                vSemaphoreDelete(pipe->data_sem);
+            }
+            if (pipe->done_sem != NULL) {
+                vSemaphoreDelete(pipe->done_sem);
+            }
+        }
+        free(pipe);
+    }
+#endif /* XIAOZHI_HTTP_PIPE_ENABLE */
+
+    if (!piped) {
+        /* 串行回退路径（与旧实现一致） */
+        while (total < want_len) {
+            int64_t t0 = esp_timer_get_time();
+            size_t ask = want_len - total;
+            if (ask > XIAOZHI_HTTP_TX_CHUNK) {
+                ask = XIAOZHI_HTTP_TX_CHUNK;
+            }
+            size_t n = fread(buf, 1, ask, fp);
+            int64_t t1 = esp_timer_get_time();
+            if (n == 0) {
+                break; /* 卡被拔走/读失败 */
+            }
+            if (http_send_all(fd, buf, n) != 0) {
+                err = ESP_FAIL; /* 客户端断开 */
+                break;
+            }
+            int64_t t2 = esp_timer_get_time();
+            t_read_us += (t1 - t0);
+            t_send_us += (t2 - t1);
+            total += n;
+        }
+    }
+
+    if (buf2 != NULL) {
+        free(buf2);
+    }
     free(buf);
     fclose(fp);
 
@@ -1012,10 +1158,11 @@ static esp_err_t download_handler(httpd_req_t *req)
      * 两者之差就是 fread/send 之间的调度空档，用于判断瓶颈在卡还是在 TCP/WiFi。
      * 同时给出内部 RAM 余量：lwIP 的 pbuf 只能用内部 RAM，余量太小会让 tcp_write 拿不到
      * 缓冲、send 反复等内存，表现为速率卡在某个固定档位。 */
-    ESP_LOGW(TAG, "下载耗时拆分 %s: total=%u ms, sd_read=%u ms, sock_send=%u ms, iram_free=%u KB(max=%u KB)",
+    ESP_LOGW(TAG, "下载耗时拆分 %s: total=%u ms, sd_read=%u ms, sock_send=%u ms, iram_free=%u KB(max=%u KB), pipe=%d",
              rel, (unsigned)(dl_us / 1000), (unsigned)(t_read_us / 1000), (unsigned)(t_send_us / 1000),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
-             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024));
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (int)piped);
 
     /* 调试期用过的 wifi ps 模式与 lwIP 统计已移除：实测两者都正常
      * （ps=NONE、drop/memerr 全 0），保留下来只会刷屏并占 flash。 */
@@ -1074,6 +1221,34 @@ static esp_err_t status_handler(httpd_req_t *req)
                         (unsigned)st.files, st.reason);
     n = status_json_cat(n, "\"sd_ready\":%s,\"sd_free_mb\":%u,",
                         xiaozhi_sdcard_ready() ? "true" : "false", free_mb);
+
+    /* 链路诊断（2026-11-30，只读，不改任何 WiFi 参数）：
+     *   wifi_ps      省电模式读回：0=NONE 1=MIN_MODEM 2=MAX_MODEM，用于确认 esp_wifi_set_ps 真的生效
+     *   wifi_phymode 协商结果：0=LR 1=11b 2=11g 3=11a 4=HT20 5=HT40 6=HE20 7=VHT20
+     *   wifi_bw      带宽：1=20MHz 2=40MHz
+     *   wifi_proto   协议位图：1=11b 2=11g 4=11n
+     *   wifi_txp     最大发射功率（0.25 dBm 为单位）
+     * 说明：IDF 没有公开"当前 MCS"接口，实发速率档位只能看驱动的收发统计
+     * （见 /api/dbg_wifi 打印的 statis dump）。 */
+    {
+        wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
+        (void)esp_wifi_get_ps(&ps);
+        int rssi = 0;
+        (void)esp_wifi_sta_get_rssi(&rssi);
+        wifi_phy_mode_t pm = WIFI_PHY_MODE_HT20;
+        (void)esp_wifi_sta_get_negotiated_phymode(&pm);
+        wifi_bandwidth_t bw = WIFI_BW_HT20;
+        (void)esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+        uint8_t proto = 0;
+        (void)esp_wifi_get_protocol(WIFI_IF_STA, &proto);
+        int8_t txp = 0;
+        (void)esp_wifi_get_max_tx_power(&txp);
+        n = status_json_cat(n,
+                            "\"wifi_ps\":%d,\"wifi_rssi\":%d,\"wifi_phymode\":%d,\"wifi_bw\":%d,"
+                            "\"wifi_proto\":%d,\"wifi_txp\":%d,",
+                            (int)ps, rssi, (int)pm, (int)bw, (int)proto, (int)txp);
+    }
+
     (void)status_json_cat(n, "\"stream\":%s,\"ver\":\"%s\",\"slot\":\"%s\",\"ota\":\"%s\"}",
                           s_stream_active ? "true" : "false", xiaozhi_ota_version(), xiaozhi_ota_slot(),
                           xiaozhi_ota_busy() ? "busy" : "idle");
@@ -1638,6 +1813,102 @@ static esp_err_t dbg_udp_handler(httpd_req_t *req)
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
+/* GET /api/dbg_wifi?dump=1
+ * 链路诊断（只读，不改任何 WiFi 参数）：把驱动的收发统计（各速率档位的成功/重传计数、
+ * PS 统计）打到串口。sdkconfig 把默认日志级别压到 WARN，所以这里临时把 wifi 相关标签
+ * 提到 DEBUG 再 dump，dump 完恢复，避免平时刷屏。
+ * 返回 {"ok":true,"ps":N,"phymode":N,"bw":N,"proto":N,"txp":N,"rssi":N}。 */
+static esp_err_t dbg_wifi_handler(httpd_req_t *req)
+{
+    char q[64];
+    bool dump = true;
+    if (httpd_req_get_url_query_len(req) > 0 && httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        char v[8];
+        if (httpd_query_key_value(q, "dump", v, sizeof(v)) == ESP_OK) {
+            dump = (atoi(v) != 0);
+        }
+    }
+
+    if (dump) {
+        esp_log_level_set("wifi", ESP_LOG_DEBUG);
+        esp_log_level_set("wifi_init", ESP_LOG_DEBUG);
+        esp_log_level_set("pp", ESP_LOG_DEBUG);
+        (void)esp_wifi_statis_dump((uint32_t)WIFI_STATIS_ALL);
+        /* dump 是同步写串口，200 ms 足够把行刷出去 */
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_log_level_set("wifi", ESP_LOG_WARN);
+        esp_log_level_set("wifi_init", ESP_LOG_WARN);
+        esp_log_level_set("pp", ESP_LOG_WARN);
+    }
+
+    wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
+    (void)esp_wifi_get_ps(&ps);
+    int rssi = 0;
+    (void)esp_wifi_sta_get_rssi(&rssi);
+    wifi_phy_mode_t pm = WIFI_PHY_MODE_HT20;
+    (void)esp_wifi_sta_get_negotiated_phymode(&pm);
+    wifi_bandwidth_t bw = WIFI_BW_HT20;
+    (void)esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+    uint8_t proto = 0;
+    (void)esp_wifi_get_protocol(WIFI_IF_STA, &proto);
+    int8_t txp = 0;
+    (void)esp_wifi_get_max_tx_power(&txp);
+
+    char body[192];
+    snprintf(body, sizeof(body),
+             "{\"ok\":true,\"ps\":%d,\"phymode\":%d,\"bw\":%d,\"proto\":%d,\"txp\":%d,\"rssi\":%d}",
+             (int)ps, (int)pm, (int)bw, (int)proto, (int)txp, rssi);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, body);
+}
+
+/* ---------------- 上传：收包 / 写卡 并行管线 ----------------
+ * 与下载相反方向：httpd 任务负责 httpd_req_recv（只能在本任务里调），
+ * 把写卡交给子任务，两边重叠。任务/内存申请失败时退回「收一块写一块」的串行实现。 */
+#if XIAOZHI_HTTP_PIPE_ENABLE
+
+typedef struct {
+    FILE *fp;
+    uint8_t *buf[XIAOZHI_HTTP_PIPE_SLOTS];
+    size_t len[XIAOZHI_HTTP_PIPE_SLOTS];  /* 0 = 结束标记 */
+    SemaphoreHandle_t free_sem;
+    SemaphoreHandle_t data_sem;
+    SemaphoreHandle_t done_sem;
+    volatile int write_err;
+    int64_t write_us;
+} http_ul_pipe_t;
+
+static void http_ul_writer_task(void *arg)
+{
+    http_ul_pipe_t *p = (http_ul_pipe_t *)arg;
+    int idx = 0;
+    while (1) {
+        if (xSemaphoreTake(p->data_sem, pdMS_TO_TICKS(15000)) != pdTRUE) {
+            break; /* 上位机停了：直接退出 */
+        }
+        size_t n = p->len[idx];
+        if (n == 0) {
+            break; /* 结束标记 */
+        }
+        int64_t ts = esp_timer_get_time();
+        if (fwrite(p->buf[idx], 1, n, p->fp) != n) {
+            p->write_err = 1;
+        }
+        p->write_us += esp_timer_get_time() - ts;
+        xSemaphoreGive(p->free_sem);
+        idx = (idx + 1) % XIAOZHI_HTTP_PIPE_SLOTS;
+        if (p->write_err) {
+            break;
+        }
+    }
+    xSemaphoreGive(p->done_sem);
+    vTaskDelete(NULL);
+}
+
+#endif /* XIAOZHI_HTTP_PIPE_ENABLE */
+
 /* POST /api/upload?path=xiaozhi/upload/xxx.bin[&mkdir=1]
  *   请求体 = 文件原始字节，长度必须由 Content-Length 给出。
  *   不支持 Transfer-Encoding: chunked（curl -T / XHR / fetch 默认都带长度，
@@ -1715,30 +1986,125 @@ static esp_err_t upload_handler(httpd_req_t *req)
     size_t done = 0;
     int timeouts = 0;
     bool io_ok = true;
-    while (done < total) {
-        size_t want = (total - done > XIAOZHI_HTTP_RX_CHUNK) ? XIAOZHI_HTTP_RX_CHUNK : (total - done);
-        int n = httpd_req_recv(req, (char *)buf, want);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            /* 手机/PC 端抖动：单次超时（recv_wait_timeout=10s）后重试，连续 5 次才放弃 */
-            if (++timeouts > 5) {
-                ESP_LOGE(TAG, "upload: recv timeout too many times, abort");
+    bool piped = false;
+
+    /* 第二块缓冲：只有多块上传才申请；申请不到就走串行 */
+    uint8_t *buf2 = NULL;
+#if XIAOZHI_HTTP_PIPE_ENABLE
+    if (s_pipe_on && total > XIAOZHI_HTTP_RX_CHUNK) {
+        buf2 = (uint8_t *)heap_caps_malloc(XIAOZHI_HTTP_RX_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf2 == NULL) {
+            buf2 = (uint8_t *)malloc(XIAOZHI_HTTP_RX_CHUNK);
+        }
+    }
+    http_ul_pipe_t *pipe = NULL;
+    if (buf2 != NULL) {
+        pipe = (http_ul_pipe_t *)calloc(1, sizeof(http_ul_pipe_t));
+    }
+    if (pipe != NULL) {
+        pipe->fp = fp;
+        pipe->buf[0] = buf;
+        pipe->buf[1] = buf2;
+        pipe->free_sem = xSemaphoreCreateCounting(XIAOZHI_HTTP_PIPE_SLOTS, XIAOZHI_HTTP_PIPE_SLOTS);
+        pipe->data_sem = xSemaphoreCreateCounting(XIAOZHI_HTTP_PIPE_SLOTS, 0);
+        pipe->done_sem = xSemaphoreCreateBinary();
+        if (pipe->free_sem != NULL && pipe->data_sem != NULL && pipe->done_sem != NULL &&
+            xTaskCreate(http_ul_writer_task, "http_ul_pipe", 4096, pipe, XIAOZHI_PRIO_LOW, NULL) == pdPASS) {
+            int idx = 0;
+            bool slot_taken = false; /* 当前缓冲是否还在本任务手上（超时重试时要保持） */
+            while (done < total) {
+                if (!slot_taken) {
+                    if (xSemaphoreTake(pipe->free_sem, pdMS_TO_TICKS(15000)) != pdTRUE) {
+                        ESP_LOGE(TAG, "upload: writer stuck, abort");
+                        io_ok = false;
+                        break;
+                    }
+                }
+                size_t want = (total - done > XIAOZHI_HTTP_RX_CHUNK) ? XIAOZHI_HTTP_RX_CHUNK : (total - done);
+                int n = httpd_req_recv(req, (char *)pipe->buf[idx], want);
+                if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                    /* 手机/PC 端抖动：单次超时（recv_wait_timeout=10s）后重试，连续 5 次才放弃 */
+                    if (++timeouts > 5) {
+                        ESP_LOGE(TAG, "upload: recv timeout too many times, abort");
+                        io_ok = false;
+                        break;
+                    }
+                    slot_taken = true;
+                    continue;
+                }
+                if (n <= 0) {
+                    ESP_LOGE(TAG, "upload: recv failed (%d), abort", n);
+                    io_ok = false;
+                    break;
+                }
+                timeouts = 0;
+                slot_taken = false;
+                pipe->len[idx] = (size_t)n;
+                done += (size_t)n;
+                xSemaphoreGive(pipe->data_sem);
+                idx = (idx + 1) % XIAOZHI_HTTP_PIPE_SLOTS;
+            }
+            /* 收尾：给写卡任务一个结束标记，并等它真的退出（之后才能 fclose） */
+            if (!slot_taken) {
+                if (xSemaphoreTake(pipe->free_sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
+                    idx = 0; /* 拿不到就复用 0 号槽，写卡任务可能已退出 */
+                }
+            }
+            pipe->len[idx] = 0;
+            xSemaphoreGive(pipe->data_sem);
+            (void)xSemaphoreTake(pipe->done_sem, pdMS_TO_TICKS(5000));
+            if (pipe->write_err) {
+                ESP_LOGE(TAG, "upload: write failed at %u", (unsigned)done);
+                io_ok = false;
+            }
+            piped = true;
+            vSemaphoreDelete(pipe->free_sem);
+            vSemaphoreDelete(pipe->data_sem);
+            vSemaphoreDelete(pipe->done_sem);
+        } else {
+            if (pipe->free_sem != NULL) {
+                vSemaphoreDelete(pipe->free_sem);
+            }
+            if (pipe->data_sem != NULL) {
+                vSemaphoreDelete(pipe->data_sem);
+            }
+            if (pipe->done_sem != NULL) {
+                vSemaphoreDelete(pipe->done_sem);
+            }
+        }
+        free(pipe);
+    }
+#endif /* XIAOZHI_HTTP_PIPE_ENABLE */
+
+    if (!piped) {
+        /* 串行回退路径（与旧实现一致） */
+        while (done < total) {
+            size_t want = (total - done > XIAOZHI_HTTP_RX_CHUNK) ? XIAOZHI_HTTP_RX_CHUNK : (total - done);
+            int n = httpd_req_recv(req, (char *)buf, want);
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (++timeouts > 5) {
+                    ESP_LOGE(TAG, "upload: recv timeout too many times, abort");
+                    io_ok = false;
+                    break;
+                }
+                continue;
+            }
+            if (n <= 0) {
+                ESP_LOGE(TAG, "upload: recv failed (%d), abort", n);
                 io_ok = false;
                 break;
             }
-            continue;
+            timeouts = 0;
+            if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+                ESP_LOGE(TAG, "upload: write failed at %u", (unsigned)done);
+                io_ok = false;
+                break;
+            }
+            done += (size_t)n;
         }
-        if (n <= 0) {
-            ESP_LOGE(TAG, "upload: recv failed (%d), abort", n);
-            io_ok = false;
-            break;
-        }
-        timeouts = 0;
-        if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
-            ESP_LOGE(TAG, "upload: write failed at %u", (unsigned)done);
-            io_ok = false;
-            break;
-        }
-        done += (size_t)n;
+    }
+    if (buf2 != NULL) {
+        free(buf2);
     }
     free(buf);
 
@@ -1992,6 +2358,26 @@ static esp_err_t stream_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* GET /api/dbg_pipe[?on=1|0]
+ * 读写并行管线运行时开关：不带参数只看状态，带 on= 则切换。
+ * 只用于现场 A/B（网络环境波动大，靠它在一分钟内交替测串行/并行）。 */
+static esp_err_t dbg_pipe_handler(httpd_req_t *req)
+{
+    char q[64];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        char val[8];
+        if (httpd_query_key_value(q, "on", val, sizeof(val)) == ESP_OK) {
+            s_pipe_on = (val[0] == '1') ? 1 : 0;
+            ESP_LOGW(TAG, "pipe set to %d", s_pipe_on);
+        }
+    }
+    char body[64];
+    snprintf(body, sizeof(body), "{\"ok\":true,\"pipe\":%d}", s_pipe_on);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, body);
+}
+
 /* ---------------- 初始化 ---------------- */
 
 /* 内存余量诊断：内部 RAM 在 SR/音频初始化后很紧，httpd 栈分配失败时靠这行定位 */
@@ -2067,8 +2453,10 @@ esp_err_t xiaozhi_http_init(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = XIAOZHI_HTTP_PORT;
     /* 原 10 个，新增 5 个 OTA 路由（list/apply/upload/status/reboot）+ /api/upload 后调到 18，
-     * 再加 POST /api/delete（App 长按删除文件/目录）后调到 19 */
-    config.max_uri_handlers = 19;
+     * 再加 POST /api/delete（App 长按删除文件/目录）后调到 19，
+     * 再加 GET /api/dbg_wifi（链路诊断）后调到 20 */
+    /* 注册的路由总数 21（含 /api/dbg_pipe），留 3 个余量 */
+    config.max_uri_handlers = 24;
     config.max_open_sockets = XIAOZHI_HTTP_MAX_SOCKETS;
     config.lru_purge_enable = true;
     /* 对端异常断开时尽快让 send 失败，避免推流任务卡在发不出去的 socket 上占住名额 */
@@ -2119,6 +2507,9 @@ esp_err_t xiaozhi_http_init(void)
     static const httpd_uri_t uri_dbg_send = {.uri = "/api/dbg_send", .method = HTTP_GET, .handler = dbg_send_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_dbg_recv = {.uri = "/api/dbg_recv", .method = HTTP_POST, .handler = dbg_recv_handler, .user_ctx = NULL};
     static const httpd_uri_t uri_dbg_udp = {.uri = "/api/dbg_udp", .method = HTTP_GET, .handler = dbg_udp_handler, .user_ctx = NULL};
+    /* 链路诊断：驱动收发统计 dump + 协商参数回读 */
+    static const httpd_uri_t uri_dbg_wifi = {.uri = "/api/dbg_wifi", .method = HTTP_GET, .handler = dbg_wifi_handler, .user_ctx = NULL};
+    static const httpd_uri_t uri_dbg_pipe = {.uri = "/api/dbg_pipe", .method = HTTP_GET, .handler = dbg_pipe_handler, .user_ctx = NULL};
 
     (void)httpd_register_uri_handler(s_server, &uri_index);
     (void)httpd_register_uri_handler(s_server, &uri_index2);
@@ -2139,6 +2530,8 @@ esp_err_t xiaozhi_http_init(void)
     (void)httpd_register_uri_handler(s_server, &uri_dbg_send);
     (void)httpd_register_uri_handler(s_server, &uri_dbg_recv);
     (void)httpd_register_uri_handler(s_server, &uri_dbg_udp);
+    (void)httpd_register_uri_handler(s_server, &uri_dbg_wifi);
+    (void)httpd_register_uri_handler(s_server, &uri_dbg_pipe);
 
     http_update_url(true);
     ESP_LOGI(TAG, "init ok: port=%d, frame=%d KB, stream by xiaozhi_camview tap", XIAOZHI_HTTP_PORT,

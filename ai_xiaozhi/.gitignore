@@ -20,7 +20,6 @@
 # Build artifacts and directories
 **/build/
 build/
-.vscode/
 *.o
 *.a
 *.out
