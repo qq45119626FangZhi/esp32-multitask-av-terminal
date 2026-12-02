@@ -10,6 +10,7 @@
 
 #include "xiaozhi_common.h"
 #include "xiaozhi_lvgl.h"
+#include "xiaozhi_wifi.h"
 #include "xiaozhi_ws.h"
 
 #define TAG "appmode"
@@ -199,6 +200,13 @@ esp_err_t xiaozhi_appmode_request(xiaozhi_mode_t mode, xiaozhi_mode_src_t src)
     if (mode < 0 || mode >= XIAOZHI_MODE_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
+    /* 未配网 / 未联网（未激活）时禁止切换模式：按键、语音口令、HTTP 全部走本入口。
+     * 上电初始化（SRC_BOOT）不受限，保证默认语音模式能正常建立。 */
+    if (src != XIAOZHI_MODE_SRC_BOOT && !xiaozhi_wifi_is_ready()) {
+        ESP_LOGW(TAG, "mode switch blocked: wifi not ready (provisioning=%d connected=%d)",
+                 (int)xiaozhi_wifi_is_provisioning(), (int)xiaozhi_wifi_is_connected());
+        return ESP_ERR_INVALID_STATE;
+    }
     if (s_req_queue == NULL) {
         ESP_LOGW(TAG, "not initialized");
         return ESP_ERR_INVALID_STATE;
@@ -358,6 +366,13 @@ bool xiaozhi_appmode_voice_text(const char *text)
 
 void xiaozhi_appmode_refresh_ui(void)
 {
+    /* 配网期间标题固定为扫码提示：上电时仲裁任务先跑、事件回调里刷新，
+     * 都不能把"请扫描二维码配置WIFI"覆盖回模式标题 */
+    if (xiaozhi_wifi_is_provisioning()) {
+        xiaozhi_lvgl_set_title((char *)XIAOZHI_LVGL_PROV_TITLE);
+        return;
+    }
+
     xiaozhi_mode_t mode = xiaozhi_appmode_get();
     if (mode < 0 || mode >= XIAOZHI_MODE_MAX) {
         return;

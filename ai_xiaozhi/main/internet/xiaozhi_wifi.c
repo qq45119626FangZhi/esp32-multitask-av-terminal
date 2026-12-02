@@ -5,6 +5,8 @@
 #include "esp_wifi.h"
 #include "esp_netif.h"
 
+#include "xiaozhi_appmode.h"
+
 void xiaozhi_wifi_nvs_init(void);
 static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data);
 static void get_device_service_name(char *service_name, size_t max);
@@ -13,6 +15,27 @@ static void wifi_prov_print_qr(const char *name, const char *username, const cha
 static EventGroupHandle_t s_wifi_event_group;
 static int s_retry_num = 0;
 static int retries = 0;
+
+/* 配网 / 联网状态（供 UI 与模式门控查询）：
+ *   s_provisioning = true  → 未配网，BLE 广播等手机扫码，屏幕显示二维码
+ *   s_connected    = true  → STA 已拿到 IP */
+static volatile bool s_provisioning = false;
+static volatile bool s_connected = false;
+
+bool xiaozhi_wifi_is_provisioning(void)
+{
+  return s_provisioning;
+}
+
+bool xiaozhi_wifi_is_connected(void)
+{
+  return s_connected;
+}
+
+bool xiaozhi_wifi_is_ready(void)
+{
+  return (!s_provisioning && s_connected);
+}
 
 #define TAG "xiaozhi_wifi"
 #define WIFI_CONNECTED_BIT BIT0
@@ -81,6 +104,9 @@ void xiaozhi_wifi_init(void)
   // 没有配网
   if (!provisioned)
   {
+    /* 标记“配网中”：标题固定为扫码提示，且禁止切换模式 / 打开详情页 */
+    s_provisioning = true;
+    s_connected = false;
     /* WARN 级别：日志编译级别为 WARN 时 INFO 会被裁掉，配网状态必须可见 */
     ESP_LOGW(TAG, "Starting provisioning (not provisioned)");
 
@@ -141,6 +167,7 @@ void xiaozhi_wifi_init(void)
   // 已经配网
   else
   {
+    s_provisioning = false;
     ESP_LOGW(TAG, "Already provisioned, starting Wi-Fi STA (BLE not advertising)");
     // 清除之前的配网初始化相关数据
     wifi_prov_mgr_deinit();
@@ -203,6 +230,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
   }
   else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
   {
+    s_connected = false;
     // 标题栏 WiFi 标识：失败/断开（重连成功后会由 GOT_IP 改回“已连接”）
     xiaozhi_lvgl_set_wifi_state(XIAOZHI_WIFI_STATE_FAILED);
     // 自动重连
@@ -215,10 +243,14 @@ static void event_handler(void *arg, esp_event_base_t event_base,
   // ! ---------------------- IP_EVENT ----------------------
   if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
   {
+    s_connected = true;
+    s_provisioning = false;
     // 标题栏 WiFi 标识：连接成功
     xiaozhi_lvgl_set_wifi_state(XIAOZHI_WIFI_STATE_CONNECTED);
-    // ! 删除配网的二维码
+    // ! 删除配网的二维码，并恢复首页正文（唤醒词提示）
     xiaozhi_lvgl_delete_qrcode();
+    // 标题从“请扫描二维码配置WIFI”恢复为当前工作模式标题
+    xiaozhi_appmode_refresh_ui();
     s_retry_num = 0;
 
     /* 省电模式在初始化阶段设置过一次，这里在拿到 IP 后再设一次并读回实际值：
@@ -350,8 +382,8 @@ static void wifi_prov_print_qr(const char *name, const char *username, const cha
   }
 
   ESP_LOGI(TAG, "Scan this QR code from the provisioning application for Provisioning.");
-  // ! 提示用户扫码配网
-  xiaozhi_lvgl_set_title("请扫码配网");
+  // ! 提示用户扫码配网（首次启动 / SW3 长按重置后都走这里，文案统一）
+  xiaozhi_lvgl_set_title((char *)XIAOZHI_LVGL_PROV_TITLE);
   // ! 显示二维码至LCD屏幕
   xiaozhi_lvgl_show_qrcode(payload);
 }

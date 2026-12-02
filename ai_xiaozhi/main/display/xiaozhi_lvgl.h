@@ -13,6 +13,10 @@ void xiaozhi_lvgl_init(void);
  * 换行符 \n 由 LVGL 标签直接解释为换行。 */
 #define XIAOZHI_LVGL_WELCOME_TEXT "你好，我是AI监控\n唤醒词：小明同学，可以语音对话"
 
+/* 配网状态下的标题文案（首次启动未配网、SW3 长按重置后重启都会进入该状态）：
+ * 统一放这里，wifi 配网入口与 appmode 的标题刷新共用，避免两处文案不一致。 */
+#define XIAOZHI_LVGL_PROV_TITLE "请扫描二维码配置WIFI"
+
 /* 公用屏幕对象（lv_screen_active() 的唯一来源，首次调用时缓存）。
  * 所有模块创建控件都应挂到它上面，不要再各自调用 lv_screen_active()——
  * 现在只有一个默认屏，两者等价；一旦将来出现第二屏（lv_screen_load），
@@ -75,6 +79,13 @@ void xiaozhi_lvgl_delete_qrcode(void);
 void xiaozhi_lvgl_set_title(char *title);
 /* 修改文本的方法 */
 void xiaozhi_lvgl_set_text(char *text);
+
+/* 首页正文（欢迎语 / 唤醒词提示）显示 / 隐藏：
+ * 配网期间隐藏，避免二维码下方仍露出"唤醒词：小明同学…"；
+ * 配网成功（拿到 IP）后恢复显示。
+ * xiaozhi_lvgl_show_qrcode() / xiaozhi_lvgl_delete_qrcode() 内部已自动联动，
+ * 业务侧一般无需直接调用，保留接口供特殊场景使用。 */
+void xiaozhi_lvgl_set_welcome_visible(bool visible);
 /* 修改emoji的方法 */
 void xiaozhi_lvgl_set_emoji(char *emoji_name);
 

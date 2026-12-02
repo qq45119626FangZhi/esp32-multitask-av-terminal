@@ -169,6 +169,11 @@ void adc_button_cb(void *arg, void *usr_data)
             break;
         case SW2_DOUBLE_CLICK:
 #if XIAOZHI_APPMODE_SW2_DOUBLE_DETAIL
+            // 未配网 / 未联网时不打开设备详情页
+            if (!xiaozhi_wifi_is_ready()) {
+                ESP_LOGW(TAG, "device detail blocked: wifi not ready");
+                break;
+            }
             // 设备详情页（版本 / Flash / PSRAM / SD），再双击一次关闭
             xiaozhi_lvgl_toggle_device_detail();
 #endif

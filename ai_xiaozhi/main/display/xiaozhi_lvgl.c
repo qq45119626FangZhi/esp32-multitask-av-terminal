@@ -413,6 +413,11 @@ void xiaozhi_lvgl_show_qrcode(char *qrcode_data)
     lv_qrcode_set_quiet_zone(qrcode, true);
     // 新建的对象默认在最上层，把覆盖层重新提回来（设备详情页 > 地址条 > 升级面板）
     xiaozhi_lvgl_overlay_raise();
+    /* 二维码居中会盖住首页正文：配网期间收起“唤醒词提示”，
+     * 配网成功（拿到 IP）后由 xiaozhi_lvgl_delete_qrcode() 恢复显示 */
+    if (text_label != NULL) {
+        lv_obj_set_hidden(text_label, true);
+    }
     // 解锁
     lvgl_port_unlock();
 }
@@ -420,12 +425,17 @@ void xiaozhi_lvgl_show_qrcode(char *qrcode_data)
 /* 删除二维码 */
 void xiaozhi_lvgl_delete_qrcode(void)
 {
-    if (qrcode == NULL) {
-        return;
-    }
     // 上锁
     lvgl_port_lock(0);
-    lv_obj_delete(qrcode);
+    if (qrcode != NULL) {
+        lv_obj_delete(qrcode);
+        qrcode = NULL; /* 置空，避免重复调用删除野指针 */
+    }
+    /* 配网结束：恢复首页正文（欢迎词 / 唤醒词提示） */
+    if (text_label != NULL) {
+        lv_obj_set_hidden(text_label, false);
+        lv_obj_invalidate(text_label);
+    }
     // 解锁
     lvgl_port_unlock();
 }
@@ -1016,6 +1026,20 @@ void xiaozhi_lvgl_set_text(char *text)
     // 上锁
     lvgl_port_lock(0);
     lv_label_set_text(text_label, text);
+    // 解锁
+    lvgl_port_unlock();
+}
+
+/* 首页正文（欢迎语 / 唤醒词提示）显示 / 隐藏 */
+void xiaozhi_lvgl_set_welcome_visible(bool visible)
+{
+    if (text_label == NULL) {
+        return;
+    }
+    // 上锁
+    lvgl_port_lock(0);
+    lv_obj_set_hidden(text_label, !visible);
+    lv_obj_invalidate(text_label);
     // 解锁
     lvgl_port_unlock();
 }

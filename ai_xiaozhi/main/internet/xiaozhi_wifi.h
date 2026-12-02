@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,7 +21,17 @@
 
 void xiaozhi_wifi_init(void);
 
+/* ---------------- 配网 / 联网状态查询（UI 与模式门控用） ---------------- */
 
+/* 是否处于“等待扫码配网”状态：未配网，BLE 配网广播中（屏幕上显示二维码） */
+bool xiaozhi_wifi_is_provisioning(void);
+
+/* 是否已联网：STA 已拿到 IP */
+bool xiaozhi_wifi_is_connected(void);
+
+/* 是否已配网且已联网（业务可用的前提）：
+ * 为 false 时禁止切换工作模式、打开设备详情页 */
+bool xiaozhi_wifi_is_ready(void);
 
 /* 清除配网信息 */
 void xiaozhi_wifi_reset(void);
