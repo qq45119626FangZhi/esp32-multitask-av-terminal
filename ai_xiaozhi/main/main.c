@@ -1,4 +1,5 @@
 #include "adc_button.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "xiaozhi_wifi.h"
 #include <stdio.h>
@@ -38,6 +39,24 @@ void process_binary_audio_frame(const char *bin_data, int data_len);
 void xiaozhi_ws_send_audio_task(void *pvParameters);
 #define TAG "main"
 
+/* ---------------- 启动内存账目（临时诊断，定位 SRAM/PSRAM 去向） ----------------
+ * 每步打印 heap 余量：SRAM（内部 RAM）free/total 与最大连续块，PSRAM 同理。
+ * sdkconfig 默认日志级别是 WARN，必须用 ESP_LOGW 才不会被编译期裁掉。 */
+static void xiaozhi_mem_step(const char *step)
+{
+    size_t s_tot = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+    size_t s_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t s_big = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    size_t p_tot = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    size_t p_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t p_big = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    ESP_LOGW(TAG, "[mem] %-14s | SRAM free=%4u/%4uKB big=%4uKB | PSRAM free=%5u/%5uKB big=%5uKB",
+             step,
+             (unsigned)(s_free / 1024), (unsigned)(s_tot / 1024), (unsigned)(s_big / 1024),
+             (unsigned)(p_free / 1024), (unsigned)(p_tot / 1024), (unsigned)(p_big / 1024));
+}
+#define MEM_STEP(s) xiaozhi_mem_step(s)
+
 xiaozhi_handle_t xiaozhi_handle;
 
 typedef enum {
@@ -50,8 +69,10 @@ typedef enum {
 } adc_button_event_t;
 void app_main(void)
 {
+    MEM_STEP("boot");
     // 创建所有的环形缓冲区
     create_all_ring_buffer();
+    // MEM_STEP("ringbuf");
     // 创建ws相关的事件标志组
     xiaozhi_handle.ws_event_group = xEventGroupCreate();
     // 注册被唤醒的回调
@@ -67,6 +88,7 @@ void app_main(void)
     xiaozhi_appmode_init();
     // Initialize ADC button
     adc_button_init();
+    // MEM_STEP("appmode+btn");
     // 注册sw2注册单击事件的回调
     adc_button_register_sw2_callback(BUTTON_SINGLE_CLICK, adc_button_cb, (void *)SW2_SINGLE_CLICK);
 #if XIAOZHI_APPMODE_SW2_LONG_DOORBELL
@@ -85,6 +107,7 @@ void app_main(void)
     xiaozhi_lvgl_init();
     // 界面就绪后刷新一次标题（显示当前工作模式）
     xiaozhi_appmode_refresh_ui();
+    // MEM_STEP("lvgl");
     // SD卡存储初始化（M1）：上电挂载 + 容量/写速日志 + 拔卡自动重挂载
     // XIAOZHI_SD_ENABLE=0 时为空实现，不影响既有语音链路
     xiaozhi_sdcard_init();
@@ -93,50 +116,63 @@ void app_main(void)
     xiaozhi_ota_init();
     // 首页右下角显示固件版本（V1.0），版本号唯一来源是 CMakeLists 的 project(... VERSION ...)
     xiaozhi_lvgl_set_version(xiaozhi_ota_version_short());
+    // MEM_STEP("sdcard+ota");
     // wifi的初始化~
     xiaozhi_wifi_init();
+    // MEM_STEP("wifi");
     // wifi 已连上（xiaozhi_wifi_init 阻塞到拿到 IP）：SNTP 校时一次（CST-8 北京时间），
     // 成功后标题栏右侧显示 "YYYY-MM-DD HH:MM:SS"，未授时保持 "--"
     xiaozhi_time_start();
     // 获取验证码的初始化
     xiaozhi_active_init();
+    // MEM_STEP("time+active");
     // ES8311的初始化
     xiaozhi_audio_init();
+    // MEM_STEP("audio_codec");
     // 摄像头初始化（M2）：SCCB 复用上面刚创建的 I2C 总线，必须放在 xiaozhi_audio_init() 之后
     // 默认由监控模式钩子按需初始化，上电不启用
     // 摄像头预览视图：默认只注册监控模式钩子（不建画面、不启用摄像头）；
     // 切到监控模式 = 启动摄像头 + 全屏预览，切走 = 关闭画面 + 释放摄像头
     xiaozhi_camview_init();
+    // MEM_STEP("camview");
     // 状态灯（WS2812 ×2，DIN=GPIO46）：LED2 由门铃事件录像驱动（录音开始点亮、
     // 20 s 结束熄灭、切模式立刻熄灭）；监控模式不点灯。XIAOZHI_LED_ENABLE=0 时为空实现
     xiaozhi_led_init();
     // 门铃业务初始化（注册门铃模式钩子：响铃/屏显/事件日志/录像钩子）
     xiaozhi_doorbell_init();
+    // MEM_STEP("led+doorbell");
     // M5 录像初始化：监控模式连续录 MJPEG-AVI（3 分钟切片、循环覆盖、卡满保护、
     // 掉盘降级），并向门铃注入事件录像后端。须在 camview / doorbell 之后调用
     // （同一模式的钩子按注册顺序执行：先开预览，再开录像）
     xiaozhi_recorder_init();
+    // MEM_STEP("recorder");
     // ! 初始化小智的状态为IDLE
     xiaozhi_handle.xiaozhi_state = XIAOZHI_STATE_IDLE;
     // SR的初始化.0
     xiaozhi_sr_init();
+    // MEM_STEP("sr_wakenet");
     // 编码器encoder的初始化
     xiaozhi_audio_encoder_init();
     // 解码器decoder的初始化
     xiaozhi_audio_decoder_init();
+    // MEM_STEP("enc+dec");
     // ws初始化
     xiaozhi_ws_init();
+    // MEM_STEP("ws");
     // M6 局域网 Web（esp_http_server）：手机浏览器访问板子 IP 即可
     //   浏览/下载 SD 卡文件、看 MJPEG 实时预览（预览只在监控模式可用）
     // 放在最后启动，避免 httpd 的栈/缓冲占用内部 RAM 影响音频与 SR 初始化
     xiaozhi_http_init();
+    // MEM_STEP("http_80");
     // 上位机高速 TCP 通道（默认 8080）：纯二进制收发，给 PC 上位机做批量上传/下载。
     // 与 HTTP 独立端口、独立任务，失败不影响网页与语音。
     xiaozhi_net_init();
+    // MEM_STEP("net_8080");
 
     /* 栈放 PSRAM（xiaozhi_task_create 统一处理，失败自动回落内部 RAM） */
     xiaozhi_task_create(xiaozhi_ws_send_audio_task, "xiaozhi_ws_send_audio_task", XIAOZHI_STACK_16K, NULL,
                         XIAOZHI_PRIO_AUDIO, NULL, 1);
+    MEM_STEP("all_done");
 
     // OTA 回滚保护确认：启动流程走到这里说明新固件能正常跑起来，
     // 调用 esp_ota_mark_app_valid_cancel_rollback() 取消"下次自动回退旧分区"。

@@ -104,7 +104,12 @@ typedef enum
     XIAOZHI_PRIO_LOW    = 2, /* 录像写盘、状态灯跟随 */
     XIAOZHI_PRIO_NORMAL = 3, /* 摄像头预览 */
     XIAOZHI_PRIO_HIGH   = 4, /* 模式仲裁、LVGL */
-    XIAOZHI_PRIO_AUDIO  = 5, /* 语音链路（SR/编码/解码/WS 发送） */
+    /* 语音链路（SR feed/fetch、编码、解码、WS 发送）统一此优先级。
+     * ! 不要把其中几个提到 6 做"实时/可缓冲"分级：6 与 5 之间是严格抢占，
+     * ! feed/fetch 就绪频率很高，编码任务会被榨到几乎拿不到时间片，
+     * ! 结果是 sr2encoder(16KB≈0.5s) 灌满丢 PCM，sr 侧 send 超时再拖住 fetch，
+     * ! 连锁打出 "AFE(FEED) is full"（2026-12-04 实测）。同级 1ms 时间片轮转才均衡。 */
+    XIAOZHI_PRIO_AUDIO  = 5,
 } xiaozhi_task_prio_t;
 
 /* 环形缓冲区容量（单位：字节） */

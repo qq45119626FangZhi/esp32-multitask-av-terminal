@@ -10,6 +10,9 @@ void xiaozhi_sr_fetch_task(void *arg);
 static const esp_afe_sr_iface_t *afe_handle = NULL;
 esp_afe_sr_data_t *afe_data = NULL;
 
+/* fetch 任务因下游 ringbuf 满而丢弃的音频帧计数，用于观察音频断裂程度 */
+static uint32_t s_drop_frames = 0;
+
 #define TAG "xiaozhi_sr"
 
 
@@ -22,8 +25,11 @@ void xiaozhi_sr_init(void)
   afe_config->vad_min_noise_ms = 1000; // 判断静默的最小延时时间
   afe_config->vad_min_speech_ms = 128; // 判断是否是人声的最短延时时间
   afe_config->vad_mode = VAD_MODE_1;   // 级别越高，对语音检测的音频数据要求越高，
-  // ! 解决ringbuff is full的问题
-  afe_config->afe_ringbuf_size = 6 * 1024;
+  /* AFE 环形缓冲按“帧数”计（每帧约 1 KB）。
+   * 之前误设 6*1024 帧（≈6 MB）来掩盖 ringbuff is full，实际只是把溢出的时间点推后；
+   * 真正原因是 fetch 里 xRingbufferSend 用了 portMAX_DELAY，下游一满就把 fetch 卡死。
+   * 这里改为 1024 帧（≈1 MB，约 30 秒余量），配合下面的超时丢帧即可。 */
+  afe_config->afe_ringbuf_size = 1024;
 
   // 关闭一些硬件上本来就不支持的功能 免得出现反效果
   afe_config->aec_init = false; // 禁用回声消除
@@ -39,6 +45,7 @@ void xiaozhi_sr_init(void)
   afe_data = afe_handle->create_from_config(afe_config);
 
   // 注册任务
+  /* 与编码/解码/WS 发送同一优先级：同级时间片轮转，避免高优先级把编码饿死 */
   xiaozhi_task_create(xiaozhi_sr_feed_task, "xiaozhi_sr_feed_task", XIAOZHI_STACK_32K, NULL, XIAOZHI_PRIO_AUDIO, NULL, 1);
   xiaozhi_task_create(xiaozhi_sr_fetch_task, "xiaozhi_sr_fetch_task", XIAOZHI_STACK_32K, NULL, XIAOZHI_PRIO_AUDIO, NULL, 1);
 }
@@ -110,14 +117,29 @@ void xiaozhi_sr_fetch_task(void *arg)
     {
 
       // if vad cache is exists, please attach the cache to the front of processed_audio to avoid data loss
-      //需要判断环形缓冲区是否满了
+      // 注意：这里不能用 portMAX_DELAY —— 下游（编码器/WS）一慢就会把 fetch 卡死，
+      // 导致 AFE 内部 ringbuf 被灌满（ringbuff is full）。语音流允许丢帧，超时即丢弃。
       if (result->vad_cache_size > 0)
       {
         // 如果有缓冲数据，就将缓冲数据也放入至环形缓冲区，注意：一定要在正常的处理音频之前放入
-        xRingbufferSend(xiaozhi_handle.ring_buffer_sr2encoder_handle, result->vad_cache, result->vad_cache_size, portMAX_DELAY);
+        if (xRingbufferSend(xiaozhi_handle.ring_buffer_sr2encoder_handle, result->vad_cache,
+                            result->vad_cache_size, pdMS_TO_TICKS(20)) != pdTRUE)
+        {
+          s_drop_frames++;
+        }
       }
       // 将PCM音频数据放入至sr2encoder的环形缓冲区
-      xRingbufferSend(xiaozhi_handle.ring_buffer_sr2encoder_handle, processed_audio, result->data_size, portMAX_DELAY);
+      if (xRingbufferSend(xiaozhi_handle.ring_buffer_sr2encoder_handle, processed_audio,
+                          result->data_size, pdMS_TO_TICKS(20)) != pdTRUE)
+      {
+        s_drop_frames++;
+        // 每 50 帧报一次，避免刷屏（WARN 级，INFO 会被编译期裁掉）
+        if ((s_drop_frames % 50U) == 1U)
+        {
+          ESP_LOGW(TAG, "sr2encoder ringbuf full, dropped %u frames (audio gap)",
+                   (unsigned)s_drop_frames);
+        }
+      }
     }
   }
 }
