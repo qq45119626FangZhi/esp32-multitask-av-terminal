@@ -33,5 +33,11 @@ bool xiaozhi_wifi_is_connected(void);
  * 为 false 时禁止切换工作模式、打开设备详情页 */
 bool xiaozhi_wifi_is_ready(void);
 
+/* 主动重连（供低速巡检调用，例如 time_task 每 5s 一次）：
+ *   - 已联网 / 正在配网 / 已关联 AP 等 DHCP 时直接返回 false，不打扰；
+ *   - 只有"彻底掉线"才发起 esp_wifi_connect()。
+ * 重复调用安全；返回值 true 仅表示本次发起了连接。 */
+bool xiaozhi_wifi_try_reconnect(void);
+
 /* 清除配网信息 */
 void xiaozhi_wifi_reset(void);

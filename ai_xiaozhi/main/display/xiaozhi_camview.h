@@ -122,3 +122,8 @@ esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb,
 /* 最近统计窗口（5 s）的实测采集帧率 ×10（如 276 = 27.6fps）。0 表示还没跑满一个窗口。
  * 采集已与显示解耦，这个值才是录像/推流可达的帧率上限。 */
 uint32_t xiaozhi_camview_grab_fps_x10(void);
+
+/* 最近统计窗口（5 s）的实测显示帧率 ×10：只统计"解码成功且真的提交给 LVGL"的帧，
+ * 解码失败/拿不到 LVGL 锁的帧不计入。供 /api/status 的 disp_fps 使用 ——
+ * 它是判断渲染优化（直刷）是否真的提速的唯一量化指标（cam_fps 只反映采集）。 */
+uint32_t xiaozhi_camview_disp_fps_x10(void);

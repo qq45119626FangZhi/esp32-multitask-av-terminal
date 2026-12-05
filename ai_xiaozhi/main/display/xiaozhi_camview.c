@@ -53,6 +53,11 @@ static SemaphoreHandle_t s_task_done = NULL;
 /* 最近一个统计窗口的实测采集帧率（×10，定点避免浮点格式化），供 /api/status 使用 */
 static volatile uint32_t s_grab_fps_x10 = 0;
 
+/* 最近一个统计窗口的实测"显示"帧率（×10）：显示任务真正画成（拿到 LVGL 锁并提交）
+ * 的次数/秒。有了它才能量化"渲染优化"的效果（例如直刷前后 15 → 20~25），
+ * 否则只能肉眼判断。供 /api/status 的 disp_fps 使用。 */
+static volatile uint32_t s_disp_fps_x10 = 0;
+
 /* ---------------- 显示解码任务（2026-11-30 采集/显示解耦） ----------------
  * 实测：软件解码一帧 QVGA JPEG + 缩放 + 刷屏约 100~120ms。如果留在采集循环里，
  * 采集（也就是录像 tap、网页推流）会被一起压到 8fps 左右 —— 这就是监控模式
@@ -383,6 +388,11 @@ static void camview_disp_task(void *arg)
     const int dst_w = s_w;
     const int dst_h = s_h;
 
+    /* 显示帧率统计（5s 窗口）：只统计"真的画成"的帧，
+     * 解码失败或拿不到 LVGL 锁的那次不计入（那时画面并没有更新）。 */
+    int64_t stat_us = esp_timer_get_time();
+    uint32_t stat_frames = 0;
+
     while (s_disp_running) {
         if (xSemaphoreTake(s_disp_sem, pdMS_TO_TICKS(200)) != pdTRUE) {
             continue;
@@ -422,14 +432,24 @@ static void camview_disp_task(void *arg)
                         .dst_h = dst_h,
                         .swap_bytes = false,
                     };
-                    /* 拿不到 LVGL 锁就直接放弃这一帧画面，绝不阻塞 */
-                    (void)xiaozhi_lvgl_video_update(camview_paint, &paint, 0);
+                    /* 拿不到 LVGL 锁就直接放弃这一帧画面，绝不阻塞；
+                     * 只有真的提交成功才算"画成一帧"（disp_fps 统计口径） */
+                    if (xiaozhi_lvgl_video_update(camview_paint, &paint, 0) == ESP_OK) {
+                        stat_frames++;
+                    }
                 } else {
                     ESP_LOGW(TAG, "disp: jpeg decode failed");
                 }
             }
         }
         xSemaphoreGive(s_disp_lock);
+
+        int64_t stat_elapsed = esp_timer_get_time() - stat_us;
+        if (stat_elapsed >= 5000000) {
+            s_disp_fps_x10 = (uint32_t)((uint64_t)stat_frames * 10000000ULL / (uint64_t)stat_elapsed);
+            stat_us = esp_timer_get_time();
+            stat_frames = 0;
+        }
     }
 
     s_disp_task = NULL;
@@ -733,6 +753,11 @@ uint32_t xiaozhi_camview_grab_fps_x10(void)
     return s_grab_fps_x10;
 }
 
+uint32_t xiaozhi_camview_disp_fps_x10(void)
+{
+    return s_disp_fps_x10;
+}
+
 esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb, void *ctx)
 {
     if (slot < 0 || slot >= XIAOZHI_CAMVIEW_TAP_SLOTS) {
@@ -783,6 +808,10 @@ esp_err_t xiaozhi_camview_set_frame_tap(int slot, xiaozhi_camview_frame_cb_t cb,
     return ESP_ERR_NOT_SUPPORTED;
 }
 uint32_t xiaozhi_camview_grab_fps_x10(void)
+{
+    return 0;
+}
+uint32_t xiaozhi_camview_disp_fps_x10(void)
 {
     return 0;
 }

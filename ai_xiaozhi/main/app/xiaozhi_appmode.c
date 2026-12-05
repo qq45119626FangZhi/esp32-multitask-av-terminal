@@ -379,6 +379,10 @@ void xiaozhi_appmode_refresh_ui(void)
     }
     /* xiaozhi_lvgl_set_title 内部对 title_label 做了空判断，LVGL 未就绪时直接返回 */
     xiaozhi_lvgl_set_title((char *)s_mode_titles[mode]);
+
+    /* 语音波形只在语音模式存在：其它模式进入时销毁对象、回收 LVGL 堆内存，
+     * 切回语音模式再重新创建（内存占用约 16 个 obj ≈ 4KB，无像素缓冲）。 */
+    xiaozhi_lvgl_wave_enable(mode == XIAOZHI_MODE_VOICE);
 }
 
 bool xiaozhi_appmode_voice_enabled(void)

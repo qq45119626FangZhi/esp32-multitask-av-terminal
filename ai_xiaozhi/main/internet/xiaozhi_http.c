@@ -51,7 +51,9 @@ static char s_url[40] = "";
  * 换来发送侧可以按自己的节奏消化突发，不再和采集强绑定。缓冲满时丢最旧的帧，
  * 保证延迟不会越积越大。 */
 #define XIAOZHI_HTTP_STREAM_FPS    15
-#define XIAOZHI_HTTP_STREAM_SLOTS  2
+/* 2026-12-04 由 2 提到 3（PSRAM 充足）：2 槽在 15fps 下只有 ~130ms 余量，
+ * WiFi 一抖动就丢最旧帧；3 槽约 200ms，延迟仍可接受，抗抖动明显更好。 */
+#define XIAOZHI_HTTP_STREAM_SLOTS  3
 
 static SemaphoreHandle_t s_frame_lock = NULL;
 static SemaphoreHandle_t s_frame_sem = NULL;
@@ -1216,6 +1218,9 @@ static esp_err_t status_handler(httpd_req_t *req)
     {
         unsigned cam10 = xiaozhi_camview_grab_fps_x10();
         n = status_json_cat(n, "\"cam_fps\":%u.%u,", cam10 / 10U, cam10 % 10U);
+        /* disp_fps：预览"真正画成"的帧率（5s 窗口），用来验证渲染优化的效果 */
+        unsigned disp10 = xiaozhi_camview_disp_fps_x10();
+        n = status_json_cat(n, "\"disp_fps\":%u.%u,", disp10 / 10U, disp10 % 10U);
     }
     n = status_json_cat(n, "\"dropped\":%u,\"files\":%u,\"reason\":\"%s\",", (unsigned)st.dropped,
                         (unsigned)st.files, st.reason);

@@ -116,6 +116,32 @@ void xiaozhi_lvgl_ota_progress_hide(void);
 /* 修改标题栏右侧的北京时间（"YYYY-MM-DD HH:MM:SS"），由 xiaozhi_time 每秒调用 */
 void xiaozhi_lvgl_set_datetime(const char *datetime);
 
+/* ==========================================================================
+ * 语音波形 + 语音状态指示
+ * ========================================================================== */
+
+/* 首页语音波形：底部 300x26 的 RGB565 canvas（约 15.6KB PSRAM），
+ * 内部建 100ms 的 LVGL 定时器，周期调用 level_getter() 取 0~100 的电平并滚动绘制。
+ *   - getter 返回 0~100 的麦克风电平（本工程接 xiaozhi_sr_mic_level）；
+ *   - 全屏预览打开时自动暂停绘制（把 SPI 带宽让给视频），关闭后自动恢复；
+ *   - 界面未就绪时只记录 getter，界面创建后自动补建；
+ *   - getter 不得阻塞、不得调用 LVGL 接口。
+ * 返回 ESP_OK / ESP_ERR_INVALID_ARG / ESP_ERR_NO_MEM。 */
+esp_err_t xiaozhi_lvgl_wave_init(uint8_t (*level_getter)(void));
+
+/* 语音状态（xiaozhi_state_t 的整数值，避免 display 层依赖 common.h）：
+ *   0 = 待机（灰）、1 = 聆听（绿）、2 = 回答（蓝）。
+ * 只用来决定波形的颜色，界面上不显示任何状态文字。
+ * 可在任意任务上下文调用（仅赋值，不触碰 LVGL 对象，无需加锁）。 */
+void xiaozhi_lvgl_set_voice_state(int state);
+
+/* 波形的开关（只在语音模式开）：
+ *   enabled=true  → 创建对象 + 启动 100ms 定时器；
+ *   enabled=false → 删除 16 个柱与容器、删定时器，回收 LVGL 堆内存。
+ * 由 appmode 在模式切换时调用（语音模式 true，门铃/监控 false）。
+ * 采样条件（已唤醒 + 非播放态 + VAD 检测到人声）在内部判断，无需调用方处理。 */
+void xiaozhi_lvgl_wave_enable(bool enabled);
+
 /* 标题栏最右侧的 WiFi 状态标识（语音/门铃模式可见，监控模式全屏预览时不显示） */
 typedef enum {
     XIAOZHI_WIFI_STATE_CONNECTING = 0, /* 连接中（上电默认，灰色） */

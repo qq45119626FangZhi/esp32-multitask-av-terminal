@@ -18,6 +18,7 @@
 
 #include "xiaozhi_lvgl.h"
 #include "xiaozhi_camview.h"
+#include "xiaozhi_wifi.h"
 
 #define TAG "time"
 
@@ -87,10 +88,24 @@ static void time_task(void *arg)
     /* 2. 每秒刷新一次屏幕时间（未授时不刷，保持 "--"）
      *    监控模式全屏预览时标题栏被画面整屏覆盖，此时不刷新：既省一次 LVGL 重绘，
      *    也避免与预览的 SPI 推送抢同一个 panel io（历史上曾触发 tx_color 入队失败）。 */
+    uint32_t wifi_check_tick = 0;
     while (1) {
         if (s_synced && !xiaozhi_camview_is_open() && xiaozhi_time_format(buf, sizeof(buf))) {
             xiaozhi_lvgl_set_datetime(buf);
         }
+
+        /* 标题栏语音状态（待机/聆听/回答）：状态变化不频繁，秒级刷新足够 */
+        xiaozhi_lvgl_set_voice_state((int)xiaozhi_handle.xiaozhi_state);
+
+        /* 3. 每 5s 巡检一次联网状态：彻底掉线时主动重连（运行中掉线/路由器重启）。
+         *    函数内部已排除"已联网 / 正在配网 / 已关联等 DHCP"三种情况，
+         *    这里不做任何判断，也不打日志（避免在 1s 循环里刷屏）。
+         *    覆盖不到"开机就没网"：那种情况 app_main 卡在 wifi_init 的等待里，本任务还没创建。 */
+        if (++wifi_check_tick >= 5) {
+            wifi_check_tick = 0;
+            (void)xiaozhi_wifi_try_reconnect();
+        }
+
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

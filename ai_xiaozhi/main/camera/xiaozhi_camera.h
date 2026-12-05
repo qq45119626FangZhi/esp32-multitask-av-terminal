@@ -55,7 +55,9 @@
  *   症状：串口刷 "cam_hal: EV-VSYNC-OVF - 100 additional misses"、
  *         "Failed to get frame: timeout"、预览任务一直 grab failed -> 监控模式全黑。
  *   3 个槽让"采集中 / 排队中 / 应用处理中"同时存在，不会互相卡死。 */
-#define XIAOZHI_CAM_FB_COUNT         3
+/* 2026-12-04 由 3 提到 4：PSRAM 充足，多一槽让"采集/排队/预览处理/录像订阅"
+ * 四路并存，进一步降低 VSYNC-OVF 与 grab timeout 的概率（每槽 QVGA JPEG 约 25KB）。 */
+#define XIAOZHI_CAM_FB_COUNT         4
 
 /* 摄像头输出（应用侧取帧）帧率上限：传感器 QVGA/JPEG 实测能到 ~48~50fps，
  * 但业务最高只要 24fps（录像），50fps 只会白白消耗 PSRAM 带宽与 CPU，

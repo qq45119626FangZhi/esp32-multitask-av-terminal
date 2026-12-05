@@ -105,6 +105,8 @@ void app_main(void)
     adc_button_register_sw3_callback(BUTTON_LONG_PRESS_START, adc_button_cb, (void *)SW3_LONG_PRESS_START);
     // lvgl初始化
     xiaozhi_lvgl_init();
+    // 首页语音波形：登记麦克风电平源（对象由 appmode 按模式创建/回收）
+    (void)xiaozhi_lvgl_wave_init(xiaozhi_sr_mic_level);
     // 界面就绪后刷新一次标题（显示当前工作模式）
     xiaozhi_appmode_refresh_ui();
     // MEM_STEP("lvgl");

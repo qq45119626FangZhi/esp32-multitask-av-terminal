@@ -4,3 +4,8 @@
 build/
 ai_xiaozhi/.vscode/
 xiaozhi-android-display/.gradle/
+ai_xiaozhi/tools/build.bat
+ai_xiaozhi/tools/flash.bat
+ai_xiaozhi/.codebuddy/issues.md
+ai_xiaozhi/build_out.txt
+ai_xiaozhi/flash_out.txt

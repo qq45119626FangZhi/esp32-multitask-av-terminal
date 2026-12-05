@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "xiaozhi_common.h"
 #include "xiaozhi_http.h"
 #include "xiaozhi_sdcard.h"
 
@@ -18,7 +19,11 @@ void xiaozhi_lvgl_show_init(void);
 #define TAG "xiaozhi_lvgl"
 #define LCD_H_RES (320)
 #define LCD_V_RES (240)
-#define LCD_DRAW_BUFF_HEIGHT 16
+/* 2026-12-04（PSRAM 充足）：16 行 → 32 行，并把缓冲从内部 DMA RAM 搬到 PSRAM
+ * （见下方 disp_cfg.flags）。每块 320*32*2 = 20KB，双缓冲 40KB；
+ * 一屏 240 行的 flush 片数由 15 降到 8，每片 DMA 更长、开销摊薄。
+ * 顺带把原来的 20KB 内部 DMA RAM 让给 mbedtls AES-DMA / 相机。 */
+#define LCD_DRAW_BUFF_HEIGHT 32
 
 extern esp_lcd_panel_handle_t panel_handle;
 extern esp_lcd_panel_io_handle_t io_handle;
@@ -328,10 +333,8 @@ void xiaozhi_lvgl_init(void)
     const lvgl_port_display_cfg_t disp_cfg = {.io_handle = io_handle,
                                               .panel_handle = panel_handle,
                                               /* buffer_size 的单位是"像素"，esp_lvgl_port 内部会再乘
-                                               * color_bytes(2) 得到字节数。原写法多乘了一次 2，
-                                               * 实际每块 = 320*16*2*2 = 20480B，双缓冲白占 40KB
-                                               * 内部 DMA RAM；修正后每块 10240B、双缓冲共 20KB，
-                                               * 为监控模式的相机（DMA 缓冲/cam_task 栈）腾出 20KB。 */
+                                               * color_bytes(2) 得到字节数。现在每块 = 320*32*2 = 20480B，
+                                               * 双缓冲共 40KB，全部在 PSRAM（flags.buff_spiram）。 */
                                               .buffer_size = LCD_H_RES * LCD_DRAW_BUFF_HEIGHT,
                                               .double_buffer = true,
                                               .hres = LCD_H_RES,
@@ -345,7 +348,11 @@ void xiaozhi_lvgl_init(void)
                                                       .mirror_y = false,
                                                   },
                                               .flags = {
-                                                  .buff_dma = true,
+                                                  /* 2026-12-04：缓冲搬到 PSRAM。
+                                                   * ! buff_dma 与 buff_spiram 互斥（caps 求交会无解），只留 spiram。
+                                                   * ! 若实机出现花屏/黑屏，先改回 buff_dma=true + 16 行验证。 */
+                                                  .buff_dma = false,
+                                                  .buff_spiram = true,
                                                   .swap_bytes = true,
                                               }};
 
@@ -456,6 +463,227 @@ static void xiaozhi_lvgl_wifi_apply(void)
     }
     lv_label_set_text(wifi_label, LV_SYMBOL_WIFI);
     lv_obj_set_style_text_color(wifi_label, lv_color_hex(color), 0);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 语音波形 + 语音状态指示                                                       */
+/* -------------------------------------------------------------------------- */
+
+/* 用 16 个普通 lv_obj 拼波形，而不是 canvas + lv_draw_rect：
+ * canvas 自绘需要手动 init/finish 图层，最容易踩坑（实测会 panic），
+ * 而 set_size/set_pos 是 LVGL 最稳的路径，且不需要额外像素缓冲。 */
+#define XIAOZHI_LVGL_WAVE_W          300
+#define XIAOZHI_LVGL_WAVE_H          26
+#define XIAOZHI_LVGL_WAVE_BARS       16
+#define XIAOZHI_LVGL_WAVE_BAR_W      14
+#define XIAOZHI_LVGL_WAVE_BAR_GAP    4
+#define XIAOZHI_LVGL_WAVE_PERIOD_MS  100
+
+static lv_obj_t *s_wave_box = NULL;
+static lv_obj_t *s_wave_bar[XIAOZHI_LVGL_WAVE_BARS];
+static lv_timer_t *s_wave_timer = NULL;
+static uint8_t (*s_wave_level_getter)(void) = NULL;
+static uint8_t s_wave_hist[XIAOZHI_LVGL_WAVE_BARS];
+static int s_wave_head = 0;
+
+/* 语音状态只用来决定波形的颜色，界面上不显示任何状态文字 */
+static int s_voice_state = 0;
+
+static const uint32_t s_voice_color[3] = {0x9E9E9E, 0x00C853, 0x2196F3};
+
+static int xiaozhi_lvgl_voice_index(void)
+{
+    return (s_voice_state >= 0 && s_voice_state <= 2) ? s_voice_state : 0;
+}
+
+void xiaozhi_lvgl_set_voice_state(int state)
+{
+    /* 只缓存状态：下一次 wave tick 会按新颜色重绘。
+     * 这里不碰任何 LVGL 对象，所以不需要拿锁 —— 模式切换时也就没有竞态（不会卡死）。 */
+    s_voice_state = state;
+}
+
+/* 重绘波形：16 根竖条，历史从右往左滚动（右侧是最新电平）。
+ * 只改子对象的尺寸/位置/颜色，100ms 一次，产出一次合并重绘。 */
+static void xiaozhi_lvgl_wave_draw(void)
+{
+    if (s_wave_box == NULL) {
+        return;
+    }
+    const uint32_t color = s_voice_color[xiaozhi_lvgl_voice_index()];
+    for (int i = 0; i < XIAOZHI_LVGL_WAVE_BARS; i++) {
+        if (s_wave_bar[i] == NULL) {
+            continue;
+        }
+        const int idx = (s_wave_head + i) % XIAOZHI_LVGL_WAVE_BARS;
+        int level = s_wave_hist[idx];
+        if (level > 100) {
+            level = 100;
+        }
+        const int h = 4 + (level * (XIAOZHI_LVGL_WAVE_H - 6)) / 100;
+        const int x = i * (XIAOZHI_LVGL_WAVE_BAR_W + XIAOZHI_LVGL_WAVE_BAR_GAP);
+        const int y = (XIAOZHI_LVGL_WAVE_H - h) / 2;
+        lv_obj_set_pos(s_wave_bar[i], x, y);
+        lv_obj_set_size(s_wave_bar[i], XIAOZHI_LVGL_WAVE_BAR_W, h);
+        lv_obj_set_style_bg_color(s_wave_bar[i], lv_color_hex(color), 0);
+    }
+}
+
+/* 是否该显示波形：只有「已唤醒 + 非扬声器播放 + VAD 检测到人声」才显示。
+ * 语音退出（超时/自动断开）后 is_wakeup 归 false → 整条隐藏，
+ * 必须重新说唤醒词、且真的在说话，才会再出现。 */
+static bool xiaozhi_lvgl_wave_active(void)
+{
+    if (s_wave_level_getter == NULL) {
+        return false;
+    }
+    if (!xiaozhi_handle.is_wakeup) {
+        return false; /* 未唤醒 */
+    }
+    if (xiaozhi_handle.xiaozhi_state == XIAOZHI_STATE_SPEAKING) {
+        return false; /* 扬声器播放中，不显示波形 */
+    }
+    return (xiaozhi_handle.vad_current_state == VAD_SPEECH); /* 没检测到人声就不显示 */
+}
+
+static void xiaozhi_lvgl_wave_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_wave_box == NULL) {
+        return;
+    }
+    /* 全屏预览 / 详情页打开时波形本来就被盖住：整条隐藏，省下一次重绘 */
+    if (xiaozhi_lvgl_video_is_open() || xiaozhi_lvgl_device_detail_is_open()) {
+        if (!lv_obj_has_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    /* 默认不显示：未唤醒/静音/播放中整条隐藏（连深色底一起消失，不占 SPI 带宽）。
+     * 只有真的检测到人声时才出现；说话间隙 VAD 转 SILENCE 会自动再消失。 */
+    if (!xiaozhi_lvgl_wave_active()) {
+        if (!lv_obj_has_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+            memset(s_wave_hist, 0, sizeof(s_wave_hist));
+            s_wave_head = 0;
+        }
+        return;
+    }
+    if (lv_obj_has_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_remove_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    s_wave_hist[s_wave_head] = s_wave_level_getter();
+    s_wave_head = (s_wave_head + 1) % XIAOZHI_LVGL_WAVE_BARS;
+    xiaozhi_lvgl_wave_draw();
+}
+
+/* 创建波形容器（调用前须已持 LVGL 锁）：界面未就绪或 getter 未注册时什么也不做 */
+static void xiaozhi_lvgl_wave_create(void)
+{
+    if (s_wave_box != NULL || s_wave_level_getter == NULL) {
+        return;
+    }
+    lv_obj_t *scr = xiaozhi_lvgl_screen();
+    if (scr == NULL) {
+        return;
+    }
+
+    s_wave_box = lv_obj_create(scr);
+    if (s_wave_box == NULL) {
+        return;
+    }
+    lv_obj_remove_style_all(s_wave_box);
+    lv_obj_set_style_bg_color(s_wave_box, lv_color_hex(0x0A0A0A), 0);
+    lv_obj_set_style_bg_opa(s_wave_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_wave_box, 2, 0);
+    lv_obj_set_style_pad_all(s_wave_box, 0, 0);
+    lv_obj_set_style_border_width(s_wave_box, 0, 0);
+    lv_obj_set_scrollbar_mode(s_wave_box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scrollable(s_wave_box, false);
+    lv_obj_set_size(s_wave_box, XIAOZHI_LVGL_WAVE_W, XIAOZHI_LVGL_WAVE_H);
+    if (text_label != NULL) {
+        lv_obj_align_to(s_wave_box, text_label, LV_ALIGN_OUT_BOTTOM_MID, 0, 8);
+    } else {
+        lv_obj_align(s_wave_box, LV_ALIGN_BOTTOM_MID, 0, -30);
+    }
+
+    const uint32_t color = s_voice_color[xiaozhi_lvgl_voice_index()];
+    for (int i = 0; i < XIAOZHI_LVGL_WAVE_BARS; i++) {
+        s_wave_bar[i] = lv_obj_create(s_wave_box);
+        if (s_wave_bar[i] == NULL) {
+            continue;
+        }
+        lv_obj_remove_style_all(s_wave_bar[i]);
+        lv_obj_set_style_bg_color(s_wave_bar[i], lv_color_hex(color), 0);
+        lv_obj_set_style_bg_opa(s_wave_bar[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_wave_bar[i], 2, 0);
+        lv_obj_set_style_border_width(s_wave_bar[i], 0, 0);
+        lv_obj_set_style_pad_all(s_wave_bar[i], 0, 0);
+        lv_obj_set_pos(s_wave_bar[i], i * (XIAOZHI_LVGL_WAVE_BAR_W + XIAOZHI_LVGL_WAVE_BAR_GAP), 10);
+        lv_obj_set_size(s_wave_bar[i], XIAOZHI_LVGL_WAVE_BAR_W, 6);
+    }
+    xiaozhi_lvgl_wave_draw();
+    /* 默认隐藏：必须等 tick 判定"检测到人声"才显示，避免刚建好就闪出一条静止基线 */
+    lv_obj_add_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+
+    if (s_wave_timer == NULL) {
+        s_wave_timer = lv_timer_create(xiaozhi_lvgl_wave_tick, XIAOZHI_LVGL_WAVE_PERIOD_MS, NULL);
+    }
+}
+
+esp_err_t xiaozhi_lvgl_wave_init(uint8_t (*level_getter)(void))
+{
+    if (level_getter == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* 只登记电平源；波形对象的创建/回收交给 xiaozhi_lvgl_wave_enable()，
+     * 由 appmode 在模式切换时按"是否语音模式"控制。 */
+    s_wave_level_getter = level_getter;
+    return ESP_OK;
+}
+
+/* 波形开/关：只在语音模式创建，其它模式删除对象并回收内存 */
+void xiaozhi_lvgl_wave_enable(bool enabled)
+{
+    if (!enabled) {
+        if (s_wave_box == NULL && s_wave_timer == NULL) {
+            return;
+        }
+        /* 拿不到锁就跳过：appmode 的 refresh_ui 是幂等的，下次切换/刷新会再收一次 */
+        if (!lvgl_port_lock(100)) {
+            return;
+        }
+        if (s_wave_timer != NULL) {
+            lv_timer_delete(s_wave_timer);
+            s_wave_timer = NULL;
+        }
+        if (s_wave_box != NULL) {
+            lv_obj_delete(s_wave_box); /* 连同 16 个柱子一起删，LVGL 堆内存回收 */
+            s_wave_box = NULL;
+        }
+        for (int i = 0; i < XIAOZHI_LVGL_WAVE_BARS; i++) {
+            s_wave_bar[i] = NULL;
+        }
+        memset(s_wave_hist, 0, sizeof(s_wave_hist));
+        s_wave_head = 0;
+        lvgl_port_unlock();
+        return;
+    }
+
+    if (xiaozhi_lvgl_screen() == NULL) {
+        return; /* 界面未就绪：show_init 之后的 refresh_ui 会再来 */
+    }
+    if (!lvgl_port_lock(100)) {
+        return;
+    }
+    xiaozhi_lvgl_wave_create();
+    if (s_wave_box != NULL && s_wave_timer != NULL) {
+        /* 不在这里显示：保持 create 时的隐藏状态，由 tick 按"检测到人声"决定显隐 */
+        lv_timer_resume(s_wave_timer);
+    }
+    lvgl_port_unlock();
 }
 
 /* 默认显示界面 */

@@ -71,7 +71,9 @@ typedef struct {
     uint32_t idx_cap;
     uint32_t *idx_off;    /* 每帧 chunk 头相对 'movi' 四字符码的偏移 */
     uint32_t *idx_size;   /* 每帧字节数 */
-    int64_t last_sync_us;
+    int64_t last_sync_us;  /* 上次回填头 + fflush */
+    int64_t last_fsync_us; /* 上次 fsync（昂贵，单独一个更长的周期） */
+    char *iobuf;          /* 文件写缓冲（PSRAM）：必须在 fclose 之后才能释放 */
 } rec_avi_t;
 
 /* ---------------- 模块状态 ---------------- */
@@ -210,6 +212,17 @@ static esp_err_t avi_open(rec_avi_t *a, const char *path, uint32_t max_frames)
         goto fail;
     }
 
+    /* 写缓冲放 PSRAM（setvbuf 必须在任何 I/O 之前调用）：
+     * AVI 每帧是「8 字节 chunk 头 + JPEG 数据」两次 fwrite，无缓冲时 8 字节的头
+     * 会单独触发一次 FATFS 扇区写，24fps 下每帧两次写盘，容易在 fsync 前后卡顿掉帧。
+     * 申请失败也不致命，退回 stdio 默认缓冲即可。 */
+    a->iobuf = (char *)heap_caps_malloc(XIAOZHI_REC_IOBUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (a->iobuf != NULL) {
+        (void)setvbuf(a->fp, a->iobuf, _IOFBF, XIAOZHI_REC_IOBUF_BYTES);
+    } else {
+        ESP_LOGW(TAG, "no psram for io buffer, fallback to default stdio buffer");
+    }
+
     uint8_t hdr[AVI_HDR_SIZE];
     uint8_t *p = hdr;
     rec_put_fourcc(&p, "RIFF");
@@ -283,12 +296,17 @@ static esp_err_t avi_open(rec_avi_t *a, const char *path, uint32_t max_frames)
     }
 
     a->last_sync_us = esp_timer_get_time();
+    a->last_fsync_us = a->last_sync_us;
     return ESP_OK;
 
 fail:
     if (a->fp != NULL) {
         fclose(a->fp);
         a->fp = NULL;
+    }
+    if (a->iobuf != NULL) {
+        heap_caps_free(a->iobuf);
+        a->iobuf = NULL;
     }
     if (a->idx_off != NULL) {
         heap_caps_free(a->idx_off);
@@ -353,8 +371,9 @@ static esp_err_t avi_patch(rec_avi_t *a, bool final)
     return ret;
 }
 
-/* 周期落盘：回填头 + fsync，掉电后文件仍可播 */
-static esp_err_t avi_sync(rec_avi_t *a)
+/* 周期落盘（便宜）：回填 AVI 头 + fflush。
+ * 只把用户缓冲交给 FATFS，几十 ms；掉电后文件头正确、已写数据可播。 */
+static esp_err_t avi_flush(rec_avi_t *a)
 {
     if (a->fp == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -363,11 +382,22 @@ static esp_err_t avi_sync(rec_avi_t *a)
     if (fflush(a->fp) != 0) {
         ret = ESP_FAIL;
     }
-    if (fsync(fileno(a->fp)) != 0) {
-        ret = ESP_FAIL;
-    }
     a->last_sync_us = esp_timer_get_time();
     return ret;
+}
+
+/* 真正同步到卡（昂贵）：单次 400~500ms，周期远长于 avi_flush。
+ * 这段时间的写盘积压由 XIAOZHI_REC_POOL_FRAMES 帧池吸收，不阻塞采集。 */
+static esp_err_t avi_fsync(rec_avi_t *a)
+{
+    if (a->fp == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    a->last_fsync_us = esp_timer_get_time();
+    if (fsync(fileno(a->fp)) != 0) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static esp_err_t avi_write_frame(rec_avi_t *a, const uint8_t *buf, size_t len)
@@ -451,6 +481,12 @@ static esp_err_t avi_close(rec_avi_t *a)
         ret = ESP_FAIL;
     }
     a->fp = NULL;
+
+    /* 写缓冲必须等 fclose 把残留刷完再释放 */
+    if (a->iobuf != NULL) {
+        heap_caps_free(a->iobuf);
+        a->iobuf = NULL;
+    }
 
     if (a->idx_off != NULL) {
         heap_caps_free(a->idx_off);
@@ -539,8 +575,8 @@ static int rec_pool_acquire(void)
  * 实际只剩 14fps。累加器按平均值排队（每帧把截止时间后移一个周期），
  * 27 帧里只丢 3 帧，长期平均严格等于 XIAOZHI_REC_FPS。
  *
- * 卡顿保护：若因 fsync/写盘阻塞导致延迟超过一个周期，把截止时间重置到
- * "现在 + 一个周期"，避免恢复后连写补帧造成码率抖动。 */
+ * 卡顿保护：若因 fsync/写盘阻塞导致延迟超过 3 个周期，才把截止时间重置到
+ * "现在 + 一个周期"，避免恢复后连写补帧造成码率抖动；轻微抖动不重置（见下方注释）。 */
 static bool rec_throttle_allow(void)
 {
     int64_t now = esp_timer_get_time();
@@ -551,7 +587,15 @@ static bool rec_throttle_allow(void)
         return false;
     }
     s_next_due_us += s_frame_gap_us;
-    if (s_next_due_us <= now) {
+
+    /* 卡顿保护：只有落后超过 3 个周期（真实卡顿）才把基准重置到"现在"。
+     *
+     * ! 以前的条件是 s_next_due_us <= now，即"只要当前时间越过新基准就重置"。
+     * ! 摄像头实测 cam_fps≈27.8（平均间隔 35.9ms），但帧间隔是抖动的：只要某一帧
+     * ! 晚到超过一个周期（22fps → 45.45ms）就触发重置，把落后时间永久丢掉、不给补帧。
+     * ! 实测代价是恒定损失 ~10% 帧率：目标 24 出 21.8、目标 22 出 19.5，与 fsync 周期无关。
+     * ! 放宽到 3 个周期后，轻微抖动留在累加器里由后续帧自然追赶，只有真卡顿才重置。 */
+    if (now - s_next_due_us > 3 * s_frame_gap_us) {
         s_next_due_us = now + s_frame_gap_us;
     }
     return true;
@@ -796,12 +840,19 @@ static void rec_write_frame(const uint8_t *buf, size_t len, int w, int h)
     s_session_bytes += len;
     s_win_frames++;
 
-    /* 每 SYNC_MS 回填头 + fsync；顺便统计实测帧率 */
+    /* 每 SYNC_MS 回填头 + fflush（便宜）；每 FSYNC_MS 才做一次昂贵的 fsync。
+     * 顺带每 3s 统计一次实测帧率。 */
     int64_t now = esp_timer_get_time();
     if ((now - s_avi.last_sync_us) >= (int64_t)XIAOZHI_REC_SYNC_MS * 1000) {
-        if (avi_sync(&s_avi) != ESP_OK) {
-            rec_degrade("sync failed");
+        if (avi_flush(&s_avi) != ESP_OK) {
+            rec_degrade("flush failed");
             return;
+        }
+        if ((now - s_avi.last_fsync_us) >= (int64_t)XIAOZHI_REC_FSYNC_MS * 1000) {
+            if (avi_fsync(&s_avi) != ESP_OK) {
+                rec_degrade("fsync failed");
+                return;
+            }
         }
         int64_t win_us = now - s_win_start_us;
         if (win_us >= 3000000) {

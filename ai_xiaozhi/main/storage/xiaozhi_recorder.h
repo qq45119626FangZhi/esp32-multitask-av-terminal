@@ -49,17 +49,26 @@
 #define XIAOZHI_REC_EVENT_ENABLE        1
 
 /* 录像帧率：按时间累加器节流（见 rec_throttle_allow），采集快于该值时均匀丢帧。
- * 2026-11-30 由 8 提到 24（门铃需求：≥20fps，目标 24fps）。 */
-#define XIAOZHI_REC_FPS                 24
+ * 2026-11-30 由 8 提到 24（门铃需求：≥20fps）。
+ * 2026-12-04 由 24 降到 22：监控 + 推流并行时实测只能写到 21.8fps，而 AVI 头固化
+ * dwRate=24，导致播放速度比实时快约 9%。降到 22 让"目标 = 可达"，播放速度准确，
+ * 节流器也不再有 2fps 的硬缺口（仍满足 ≥20fps 需求）。 */
+#define XIAOZHI_REC_FPS                 22
 
 /* 单个文件最长时长（ms）：需求规定单文件最长 3 分钟 */
 #define XIAOZHI_REC_SLICE_MS            180000
 
-/* 回填 AVI 头 + fsync 的周期（ms）：掉电最多丢这么多，文件仍可播。
- * 2026-11-30 由 1000 改为 3000：24fps 下 fsync 会周期性阻塞几百毫秒，
- * 实测门铃 20s 事件录像平均只有 21.9fps（目标 24）。fsync 拉长到 3s 后
- * 卡顿次数减少 2/3，掉电最多丢 3s（用户已确认可接受 2~3s）。 */
+/* 「回填 AVI 头 + fflush」的周期（ms）：只把用户缓冲交给 FATFS，代价很小（几十 ms），
+ * 保证掉电后文件头正确、已写数据可播。掉电最多丢这么多视频数据。 */
 #define XIAOZHI_REC_SYNC_MS             3000
+
+/* 「fsync（FAT/卡真正同步）」的周期（ms）：代价大。
+ * ! f_sync 的阻塞时间与两次 sync 之间的脏数据量成正比：3s 间隔约 100~160ms，
+ * ! 10s 间隔会变成 400~500ms（2026-12-04 实测：SYNC 拉到 10s 后 fps 从 21.8 掉到 19.4）。
+ * ! 2026-12-04 曾试过 30s，结果录像到第 60 秒（第二次 fsync 处）整机 panic 重启：
+ * ! 30s 攒下的写入量 + FAT/目录更新，单次停顿越过 INT_WDT(300ms) 就直接重启。
+ * ! 结论：fsync 必须"频繁且轻量"，这里与 SYNC_MS 取同值（等价于原来的 3s 全量落盘）。 */
+#define XIAOZHI_REC_FSYNC_MS            3000
 
 /* 门铃事件录像的状态灯（需求 2026-11-30）：
  *   开始录制点亮 LED2（白色满亮度，颜色宏见 xiaozhi_led.h 的 XIAOZHI_LED_EVENT_*），
@@ -81,14 +90,23 @@
 /* 拒绝/降级后的重试周期（ms） */
 #define XIAOZHI_REC_RETRY_MS            5000
 
-/* 帧缓冲池个数（PSRAM）：tap 拷进池子、worker 写盘，池子满了丢帧不阻塞预览 */
-#define XIAOZHI_REC_POOL_FRAMES         4
+/* 帧缓冲池个数（PSRAM）：tap 拷进池子、worker 写盘，池子满了丢帧不阻塞预览。
+ * 2026-12-04 8 → 16（单帧上限同时 64KB → 48KB，池占用 768KB）：
+ *   实测监控+推流并行时 dropped 5.2%（1086 帧丢 60），丢帧集中在 f_sync（3s 一次）
+ *   前后，每次约丢 3~4 帧（130~160ms 卡顿）。8 槽 ≈ 333ms 缓冲刚好卡在边界，
+ *   16 槽 ≈ 667ms 能连续扛住两次抖动叠加。 */
+#define XIAOZHI_REC_POOL_FRAMES         16
 
-/* 单帧上限（字节）：QVGA JPEG q=12 约 12~30KB，留足余量；超过直接丢帧 */
-#define XIAOZHI_REC_FRAME_MAX_BYTES     (64 * 1024)
+/* 单帧上限（字节）：QVGA JPEG q=12 实测 12~30KB，48KB 留足余量；超过直接丢帧 */
+#define XIAOZHI_REC_FRAME_MAX_BYTES     (48 * 1024)
 
-/* 待写队列深度 */
-#define XIAOZHI_REC_QUEUE_LEN           4
+/* 待写队列深度：必须与池子同量级，否则池子还有空槽时队列先满照样丢帧 */
+#define XIAOZHI_REC_QUEUE_LEN           16
+
+/* AVI 文件写缓冲（PSRAM）：每帧要写「8 字节 chunk 头 + JPEG 数据」两次 fwrite，
+ * 没有缓冲时 8 字节的头会单独触发一次 FATFS 扇区写，24fps 就是每帧两次写盘。
+ * 32KB 一次能吞下 1~2 帧，块头和数据合并落盘，抗卡抖动。 */
+#define XIAOZHI_REC_IOBUF_BYTES         (32 * 1024)
 
 /* AVI 头的默认宽高（真值由首帧回填，摄像头固定 QVGA） */
 #define XIAOZHI_REC_W                   320

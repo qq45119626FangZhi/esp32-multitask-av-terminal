@@ -38,58 +38,87 @@ Go to the project directory and run:
 Executing action: all (aliases: build)
 Running ninja in directory F:\C202606\project\ESP\esp32-multitask-av-terminal\ai_xiaozhi\build
 Executing "ninja all"...
-[1/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/common/xiaozhi_common.c.obj
-[2/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/led/xiaozhi_led.c.obj
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/led/xiaozhi_led.c: In function 'xiaozhi_led_init':
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/led/xiaozhi_led.c:158:43: warning: excess elements in struct initializer
-  158 |     rmt_copy_encoder_config_t copy_cfg = {0};
-      |                                           ^
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/led/xiaozhi_led.c:158:43: note: (near initialization for 'copy_cfg')
-[3/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/storage/xiaozhi_sdcard.c.obj
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/storage/xiaozhi_sdcard.c:103:13: warning: 'xiaozhi_sdcard_cache_update' defined but not used [-Wunused-function]
-  103 | static void xiaozhi_sdcard_cache_update(void)
-      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~
-[4/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/storage/xiaozhi_recorder.c.obj
-[5/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_time.c.obj
-[6/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/display/xiaozhi_camview.c.obj
-[7/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/audio/xiaozhi_audio_encoder.c.obj
-[8/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_active.c.obj
-[9/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/doorbell/xiaozhi_doorbell.c.obj
-[10/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/app/xiaozhi_appmode.c.obj
+[1/17] Performing build step for 'bootloader'
+[1/1] C:\Windows\system32\cmd.exe /C "cd /D F:\C202606\project\ESP\esp32-multitask-av-terminal\ai_xiaozhi\build\bootloader\esp-idf\esptool_py && D:\C_Project_IDE\esp\v5.3.4\tools\python\v5.3.4\venv\Scripts\python.exe D:/C_Project_IDE/esp/v5.3.4/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/bootloader/bootloader.bin"
+Bootloader binary size 0x5280 bytes. 0x2d80 bytes (36%) free.
+[2/17] No install step for 'bootloader'
+[3/17] Completed 'bootloader'
+[4/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/display/xiaozhi_lvgl.c.obj
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c: In function 'xiaozhi_lvgl_wave_tick':
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:557:9: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  557 |         if (!lv_obj_has_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN)) {
+      |         ^~
+In file included from F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/lvgl.h:21,
+                 from F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/lvgl.h:1,
+                 from F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/espressif__esp_lvgl_port/include/esp_lvgl_port.h:16,
+                 from F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.h:6,
+                 from F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:1:
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:558:13: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  558 |             lv_obj_add_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+      |             ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:566:9: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  566 |         if (!lv_obj_has_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN)) {
+      |         ^~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:567:13: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  567 |             lv_obj_add_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+      |             ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:573:5: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  573 |     if (lv_obj_has_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN)) {
+      |     ^~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:574:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  574 |         lv_obj_remove_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c: In function 'xiaozhi_lvgl_wave_create':
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/display/xiaozhi_lvgl.c:629:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  629 |     lv_obj_add_flag(s_wave_box, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~~~~~~~~~~~~
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+[5/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/display/xiaozhi_camview.c.obj
+[6/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/ota/xiaozhi_ota.c.obj
+[7/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_time.c.obj
+[8/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_wifi.c.obj
+[9/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/app/xiaozhi_appmode.c.obj
 F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/app/xiaozhi_appmode.c:48:20: warning: 'xiaozhi_appmode_src_name' defined but not used [-Wunused-function]
    48 | static const char *xiaozhi_appmode_src_name(xiaozhi_mode_src_t src)
       |                    ^~~~~~~~~~~~~~~~~~~~~~~~
-[11/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/audio/xiaozhi_audio_decoder.c.obj
-[12/24] Performing build step for 'bootloader'
-[1/1] C:\Windows\system32\cmd.exe /C "cd /D F:\C202606\project\ESP\esp32-multitask-av-terminal\ai_xiaozhi\build\bootloader\esp-idf\esptool_py && D:\C_Project_IDE\esp\v5.3.4\tools\python\v5.3.4\venv\Scripts\python.exe D:/C_Project_IDE/esp/v5.3.4/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/bootloader/bootloader.bin"
-Bootloader binary size 0x5280 bytes. 0x2d80 bytes (36%) free.
-[13/24] No install step for 'bootloader'
-[14/24] Completed 'bootloader'
-[15/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_ws.c.obj
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/internet/xiaozhi_ws.c: In function 'websocket_event_handler':
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/internet/xiaozhi_ws.c:64:59: warning: passing argument 1 of 'xiaozhi_handle.process_text_frame' discards 'const' qualifier from pointer target type [-Wdiscarded-qualifiers]
-   64 |                     xiaozhi_handle.process_text_frame(data->data_ptr);
-      |                                                       ~~~~^~~~~~~~~~
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/internet/xiaozhi_ws.c:64:59: note: expected 'char *' but argument is of type 'const char *'
-[16/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/audio/xiaozhi_sr.c.obj
-[17/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/main.c.obj
+[10/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_active.c.obj
+[11/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/doorbell/xiaozhi_doorbell.c.obj
+[12/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/main.c.obj
 F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/main.c: In function 'adc_button_cb':
-F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/main.c:185:26: warning: cast from pointer to integer of different size [-Wpointer-to-int-cast]
-  185 |     uint8_t event_type = (uint8_t)usr_data;
+F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/main/main.c:187:26: warning: cast from pointer to integer of different size [-Wpointer-to-int-cast]
+  187 |     uint8_t event_type = (uint8_t)usr_data;
       |                          ^
-[18/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_net.c.obj
-[19/24] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/internet/xiaozhi_http.c.obj
-[20/24] Linking C static library esp-idf\main\libmain.a
-[21/24] Generating ld/sections.ld
-[22/24] Linking CXX executable esp32_aixiaozhi.elf
-[23/24] Generating binary image from built executable
+[13/17] Linking C static library esp-idf\main\libmain.a
+[14/17] Generating ld/sections.ld
+[15/17] Linking CXX executable esp32_aixiaozhi.elf
+[16/17] Generating binary image from built executable
 esptool.py v4.11.0
 Creating esp32s3 image...
 Merged 2 ELF sections
 Successfully created esp32s3 image.
 Generated F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/esp32_aixiaozhi.bin
-[24/24] C:\Windows\system32\cmd.exe /C "cd /D F:\C202606\project\ESP\esp32-multitask-av-terminal\ai_xiaozhi\build\esp-idf\esptool_py && D:\C_Project_IDE\esp\v5.3.4\tools\python\v5.3.4\venv\Scripts\python.exe D:/C_Project_IDE/esp/v5.3.4/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/partition_table/partition-table.bin F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/esp32_aixiaozhi.bin"
-esp32_aixiaozhi.bin binary size 0x29f2a0 bytes. Smallest app partition is 0x3d0000 bytes. 0x130d60 bytes (31%) free.
+[17/17] C:\Windows\system32\cmd.exe /C "cd /D F:\C202606\project\ESP\esp32-multitask-av-terminal\ai_xiaozhi\build\esp-idf\esptool_py && D:\C_Project_IDE\esp\v5.3.4\tools\python\v5.3.4\venv\Scripts\python.exe D:/C_Project_IDE/esp/v5.3.4/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/partition_table/partition-table.bin F:/C202606/project/ESP/esp32-multitask-av-terminal/ai_xiaozhi/build/esp32_aixiaozhi.bin"
+esp32_aixiaozhi.bin binary size 0x2a0150 bytes. Smallest app partition is 0x3d0000 bytes. 0x12feb0 bytes (31%) free.
 
 Project build complete. To flash, run:
  idf.py flash

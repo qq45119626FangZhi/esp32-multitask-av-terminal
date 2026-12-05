@@ -50,6 +50,40 @@ void xiaozhi_sr_init(void)
   xiaozhi_task_create(xiaozhi_sr_fetch_task, "xiaozhi_sr_fetch_task", XIAOZHI_STACK_32K, NULL, XIAOZHI_PRIO_AUDIO, NULL, 1);
 }
 
+/* 麦克风电平（0~100），供首页语音波形显示。
+ * 每喂一帧（约 30ms）更新一次，只算峰值，成本可忽略；不做任何阻塞/日志。 */
+static volatile uint8_t s_mic_level = 0;
+
+uint8_t xiaozhi_sr_mic_level(void)
+{
+  return s_mic_level;
+}
+
+/* 峰值 → 0~100：近场人声峰值常见 2000~10000，>8000 视为满格，
+ * 小音量也能看出起伏（线性映射，不做平方根，避免额外运算）。 */
+static void xiaozhi_sr_update_mic_level(const int16_t *pcm, int samples)
+{
+  int32_t peak = 0;
+  for (int i = 0; i < samples; i++)
+  {
+    int32_t v = pcm[i];
+    if (v < 0)
+    {
+      v = -v;
+    }
+    if (v > peak)
+    {
+      peak = v;
+    }
+  }
+  uint32_t level = (uint32_t)peak * 100U / 8000U;
+  if (level > 100U)
+  {
+    level = 100U;
+  }
+  s_mic_level = (uint8_t)level;
+}
+
 /* feed 数据的任务 */
 void xiaozhi_sr_feed_task(void *arg)
 {
@@ -63,6 +97,8 @@ void xiaozhi_sr_feed_task(void *arg)
   {
     // 问ES8311要数据
     xiaozhi_audio_record((uint8_t *)i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
+    // 顺便算一次输入电平（约 480 个采样，几十微秒），供 UI 画波形
+    xiaozhi_sr_update_mic_level(i2s_buff, audio_chunksize * feed_channel);
     afe_handle->feed(afe_data, i2s_buff);
   }
 }

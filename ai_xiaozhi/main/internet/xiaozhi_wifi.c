@@ -37,6 +37,25 @@ bool xiaozhi_wifi_is_ready(void)
   return (!s_provisioning && s_connected);
 }
 
+/* 主动重连（供 time_task 每 5s 巡检调用）。
+ *   - 已拿到 IP 或正在配网：什么都不做；
+ *   - 已关联 AP 但还在等 DHCP（get_ap_info 成功）：也不做，否则会打断 DHCP；
+ *   - 其余情况发起 connect（驱动返回 ESP_ERR_WIFI_CONN 表示"正在连接"，视为正常）。
+ * 返回值 true 仅代表本次确实发起了连接。不打印日志：这是低速巡检，避免刷屏。 */
+bool xiaozhi_wifi_try_reconnect(void)
+{
+  if (s_connected || s_provisioning)
+  {
+    return false;
+  }
+  wifi_ap_record_t ap = {0};
+  if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+  {
+    return false;
+  }
+  return (esp_wifi_connect() == ESP_OK);
+}
+
 #define TAG "xiaozhi_wifi"
 #define WIFI_CONNECTED_BIT BIT0
 #define PROV_QR_VERSION "v1"
